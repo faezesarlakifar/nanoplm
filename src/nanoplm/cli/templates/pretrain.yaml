@@ -263,6 +263,17 @@ pretraining:
   # Draws R uniformly from loopie_loop_count ± jitter, fresh per micro-batch.
   loopie_loop_count_jitter: 0           # 0 = fixed depth; 1 at count 2 gives R in {1,2,3}
 
+  # ── data2vec 2.0 latent loss (d2v2_* used only when data2vec2: true) ───────
+
+  # Adds a loss that predicts an EMA teacher's layer average at masked tokens.
+  data2vec2: false
+  d2v2_lambda: null                     # latent weight; null = 0.45 / (2 * hidden_size)
+  d2v2_loss_scale: 1.0                  # x squared error summed over dims (data2vec 2.0)
+  d2v2_ema_decay_start: 0.9999
+  d2v2_ema_decay_end: 0.99999
+  d2v2_ema_anneal_steps: 100000         # linear start -> end over this many EMA updates
+  d2v2_head_layers: 2                   # regression MLP D -> 2D -> GELU -> D (not in pytorch_model.bin)
+
   # ── MLM objective ─────────────────────────────────────────────────────────
 
   mlm_probability: 0.3

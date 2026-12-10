@@ -1035,6 +1035,87 @@
             "value": true
           }
         },
+        "data2vec2": {
+          "type": "boolean",
+          "default": false,
+          "x-nanoplm-group": "data2vec 2.0 latent loss (d2v2_* used only when data2vec2: true)"
+        },
+        "d2v2_lambda": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null,
+          "x-nanoplm-group": "data2vec 2.0 latent loss (d2v2_* used only when data2vec2: true)",
+          "minimum": 0,
+          "description": "latent weight; null = 0.45 / (2 * hidden_size)",
+          "x-nanoplm-visible-when": {
+            "field": "data2vec2",
+            "op": "==",
+            "value": true
+          }
+        },
+        "d2v2_loss_scale": {
+          "type": "number",
+          "default": 1.0,
+          "x-nanoplm-group": "data2vec 2.0 latent loss (d2v2_* used only when data2vec2: true)",
+          "exclusiveMinimum": 0,
+          "description": "x squared error summed over dims (data2vec 2.0)",
+          "x-nanoplm-advanced": true,
+          "x-nanoplm-visible-when": {
+            "field": "data2vec2",
+            "op": "==",
+            "value": true
+          }
+        },
+        "d2v2_ema_decay_start": {
+          "type": "number",
+          "default": 0.9999,
+          "x-nanoplm-group": "data2vec 2.0 latent loss (d2v2_* used only when data2vec2: true)",
+          "minimum": 0,
+          "maximum": 1,
+          "x-nanoplm-visible-when": {
+            "field": "data2vec2",
+            "op": "==",
+            "value": true
+          }
+        },
+        "d2v2_ema_decay_end": {
+          "type": "number",
+          "default": 0.99999,
+          "x-nanoplm-group": "data2vec 2.0 latent loss (d2v2_* used only when data2vec2: true)",
+          "minimum": 0,
+          "maximum": 1,
+          "x-nanoplm-visible-when": {
+            "field": "data2vec2",
+            "op": "==",
+            "value": true
+          }
+        },
+        "d2v2_ema_anneal_steps": {
+          "type": "integer",
+          "default": 100000,
+          "x-nanoplm-group": "data2vec 2.0 latent loss (d2v2_* used only when data2vec2: true)",
+          "minimum": 0,
+          "description": "linear start -> end over this many EMA updates",
+          "x-nanoplm-visible-when": {
+            "field": "data2vec2",
+            "op": "==",
+            "value": true
+          }
+        },
+        "d2v2_head_layers": {
+          "type": "integer",
+          "default": 2,
+          "x-nanoplm-group": "data2vec 2.0 latent loss (d2v2_* used only when data2vec2: true)",
+          "minimum": 1,
+          "description": "regression MLP D -> 2D -> GELU -> D (not in pytorch_model.bin)",
+          "x-nanoplm-visible-when": {
+            "field": "data2vec2",
+            "op": "==",
+            "value": true
+          }
+        },
         "mlm_probability": {
           "type": "number",
           "default": 0.3,
@@ -1443,6 +1524,7 @@
         "Duration + LR schedule": "Token budget, not epochs.\n  lr_schedule: wsd\n    set stable_tokens + decay_tokens\n    stable_tokens INCLUDES warmup \u2014 it is the point where decay begins,\n    not a length added after warmup. decay_tokens IS a length after that.\n  lr_schedule: warmup_stable | cosine | linear\n    comment out stable_tokens / decay_tokens; uncomment train_tokens\nwarmup_steps is used by ALL schedules.\nPrefer tokens over steps. Step overrides (below) replace their *_tokens twin \u2014 never set both of a pair.",
         "Optimizer \u2014 shared & Adam side": "adam_* also drives the AdamW side (1D params + embeddings/unembed) when\noptimizer is muon | normuon | nordion2.",
         "Loopie stochastic depth (only when model.use_loopie: true)": "Draws R uniformly from loopie_loop_count \u00b1 jitter, fresh per micro-batch.",
+        "data2vec 2.0 latent loss (d2v2_* used only when data2vec2: true)": "Adds a loss that predicts an EMA teacher's layer average at masked tokens.",
         "Precision": "Recommended: keep bf16 enabled (~1.5\u20133\u00d7 speedup).\nWhen bf16: true, hardware picks the best path:\n  CUDA Ampere+ (A100, RTX 3090+)  \u2192  bf16 + TF32\n  CUDA Volta/Turing (V100, 2080)  \u2192  fp16 fallback\n  Apple Silicon (M1/M2/M3/\u2026)      \u2192  fp16 (hardware accelerated)\n  CPU                             \u2192  fp32 (no mixed precision)"
       }
     },

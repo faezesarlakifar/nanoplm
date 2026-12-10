@@ -1,5 +1,6 @@
 """Configuration dataclasses for pretraining pipelines."""
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
@@ -306,6 +307,18 @@ class PretrainingConfig:
     # {loopie_loop_count - j, ..., loopie_loop_count + j} once per micro-batch,
     # shared by every stored layer and locked-step across DP ranks.
     loopie_loop_count_jitter: int = 0
+
+    # data2vec 2.0-style latent loss: MLM + lambda * regression of an EMA
+    # teacher's layer average at masked tokens. d2v2_* keys are inert unless
+    # data2vec2 is true.
+    data2vec2: bool = False
+    d2v2_lambda: Optional[float] = None      # None = 0.45 / (2 * hidden_size), resolved at model build
+    d2v2_loss_scale: float = 1.0             # x squared error summed over dims
+    d2v2_ema_decay_start: float = 0.9999     # 1 = frozen teacher (EMA step skipped)
+    d2v2_ema_decay_end: float = 0.99999
+    d2v2_ema_anneal_steps: int = 100000      # linear start -> end over this many EMA updates
+    d2v2_head_layers: int = 2                # regression MLP on the student's final hidden
+
     def __post_init__(self) -> None:
         for name in (
             "mlm_probability",
@@ -489,6 +502,54 @@ class PretrainingConfig:
                 "debug_memory_snapshot_max_entries must be >= 1, "
                 f"got {self.debug_memory_snapshot_max_entries}"
             )
+
+        self._validate_data2vec2()
+
+    def _validate_data2vec2(self) -> None:
+        if isinstance(self.data2vec2, str):
+            self.data2vec2 = self.data2vec2.strip().lower() == "true"
+        self.data2vec2 = bool(self.data2vec2)
+
+        if self.d2v2_lambda is not None:
+            try:
+                self.d2v2_lambda = float(self.d2v2_lambda)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"d2v2_lambda must be a number or null, got {self.d2v2_lambda!r}"
+                ) from exc
+            if not (math.isfinite(self.d2v2_lambda) and self.d2v2_lambda >= 0):
+                raise ValueError(f"d2v2_lambda must be >= 0, got {self.d2v2_lambda}")
+
+        for name in ("d2v2_loss_scale", "d2v2_ema_decay_start", "d2v2_ema_decay_end"):
+            try:
+                setattr(self, name, float(getattr(self, name)))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} must be a number, got {getattr(self, name)!r}") from exc
+        if not (math.isfinite(self.d2v2_loss_scale) and self.d2v2_loss_scale > 0):
+            raise ValueError(f"d2v2_loss_scale must be > 0, got {self.d2v2_loss_scale}")
+        # Closed range as in data2vec 2.0: decay 1 means a frozen teacher.
+        for name in ("d2v2_ema_decay_start", "d2v2_ema_decay_end"):
+            v = getattr(self, name)
+            if not 0.0 <= v <= 1.0:
+                raise ValueError(f"{name} must be in [0, 1], got {v}")
+
+        for name in ("d2v2_ema_anneal_steps", "d2v2_head_layers"):
+            try:
+                setattr(self, name, int(getattr(self, name)))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} must be an integer, got {getattr(self, name)!r}") from exc
+        if self.d2v2_ema_anneal_steps < 0:
+            raise ValueError(
+                f"d2v2_ema_anneal_steps must be >= 0, got {self.d2v2_ema_anneal_steps}"
+            )
+        if self.d2v2_head_layers < 1:
+            raise ValueError(f"d2v2_head_layers must be >= 1, got {self.d2v2_head_layers}")
+
+        # The teacher is a second model; TE fp8 modules would need their own
+        # recipe state per model and are not supported.
+        if self.data2vec2 and self.fp8:
+            raise ValueError("data2vec2=true is not supported with fp8=true.")
+        # TODO: reject data2vec2 together with Stage 1's data2vec once that is re-applied.
 
 
 @dataclass

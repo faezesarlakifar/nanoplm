@@ -1515,6 +1515,10 @@ def _load_pretrain_config(config: Dict[str, Any]) -> PretrainingConfig:
         "random_token_prob",
         "keep_probability",
         "mlm_span_mean_length",
+        "d2v2_lambda",
+        "d2v2_loss_scale",
+        "d2v2_ema_decay_start",
+        "d2v2_ema_decay_end",
     ]
 
     def _parse_float_like(raw_value: Any, field_name: str) -> float:
@@ -1561,6 +1565,8 @@ def _load_pretrain_config(config: Dict[str, Any]) -> PretrainingConfig:
         "mlm_span_max_length",
         "debug_memory_snapshot_step",
         "debug_memory_snapshot_max_entries",
+        "d2v2_ema_anneal_steps",
+        "d2v2_head_layers",
     ):
         if int_key in kwargs and kwargs[int_key] is not None:
             try:
@@ -1596,6 +1602,7 @@ def _load_pretrain_config(config: Dict[str, Any]) -> PretrainingConfig:
         "debug_layerwise_metrics",
         "debug_memory_snapshot",
         "mlm_standard_amino_acids_only",
+        "data2vec2",
     ]:
         if bool_key in kwargs:
             value = kwargs[bool_key]

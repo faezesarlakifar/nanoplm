@@ -55,6 +55,9 @@ def visibility_gates() -> dict:
         g[f] = eq_true("use_noble")
     for f in ("mhc_n_streams", "mhc_lite_wrapping_level", "mhc_triton_fused"):
         g[f] = eq_true("use_mhc_lite")
+    for f in ("d2v2_lambda", "d2v2_loss_scale", "d2v2_ema_decay_start", "d2v2_ema_decay_end",
+              "d2v2_ema_anneal_steps", "d2v2_head_layers"):
+        g[f] = eq_true("data2vec2")
     g["repo_after_n_layers"] = eq_true("use_repo")
     g["prores_T"] = eq_true("use_prores")
     for f in ("moe_num_experts", "moe_top_k", "moe_use_bias_correction", "moe_aux_loss_coef",
