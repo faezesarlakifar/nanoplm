@@ -273,6 +273,7 @@ pretraining:
   d2v2_ema_decay_end: 0.99999
   d2v2_ema_anneal_steps: 100000         # linear start -> end over this many EMA updates
   d2v2_head_layers: 2                   # regression MLP D -> 2D -> GELU -> D (not in pytorch_model.bin)
+  d2v2_start_step: 0                    # MLM-only optimizer steps before data2vec starts (warm start)
 
   # ── MLM objective ─────────────────────────────────────────────────────────
 

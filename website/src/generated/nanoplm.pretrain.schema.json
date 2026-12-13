@@ -1116,6 +1116,18 @@
             "value": true
           }
         },
+        "d2v2_start_step": {
+          "type": "integer",
+          "default": 0,
+          "x-nanoplm-group": "data2vec 2.0 latent loss (d2v2_* used only when data2vec2: true)",
+          "minimum": 0,
+          "description": "MLM-only optimizer steps before data2vec starts (warm start)",
+          "x-nanoplm-visible-when": {
+            "field": "data2vec2",
+            "op": "==",
+            "value": true
+          }
+        },
         "mlm_probability": {
           "type": "number",
           "default": 0.3,

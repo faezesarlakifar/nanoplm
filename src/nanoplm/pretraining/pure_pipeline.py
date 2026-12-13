@@ -2456,7 +2456,7 @@ def _check_checkpoint_keys(model, model_sd: dict, path) -> None:
 def _load_checkpoint(
     model, optimizer, scheduler, checkpoint_dir, device,
     distributed=False, load_scheduler=True, distributed_mode="fsdp",
-    optim_model=None,
+    optim_model=None, d2v2_started=True,
 ) -> Tuple[int, int]:
     """Restore model, optimizer, (optionally) scheduler, and RNG states.
 
@@ -2467,6 +2467,9 @@ def _load_checkpoint(
             instead of relying on the pickled ``lr_lambda``.
         optim_model: module owning every optimizer param, for the FSDP
             optimizer state-dict API (default ``model``).
+        d2v2_started: the checkpoint's data2vec2 ``started`` flag. False (saved
+            before the warm start): the head has no optimizer state and starts
+            fresh instead of raising.
     """
     _opt_model = model if optim_model is None else optim_model
     ckp = Path(checkpoint_dir)
@@ -2512,11 +2515,13 @@ def _load_checkpoint(
     if distributed and _is_fsdp(distributed_mode) and dist.is_initialized():
         _fsdp_opts = StateDictOptions(full_state_dict=True)
         _split_opt = isinstance(optimizer, MuonAdamWGroup) and "muon" in opt_sd
-        # data2vec2: the head has a gradient from step 1, so a checkpoint from
-        # a data2vec2 run always holds its optimizer state. A gap means the
-        # checkpoint is from another kind of run.
+        # data2vec2: the head has a gradient every step once data2vec has
+        # started, so a checkpoint saved after the start always holds its
+        # optimizer state. A gap means the checkpoint is from another kind of
+        # run. Before the start the gap is expected.
         _d2v2_joint = isinstance(_opt_model, d2v2.JointStateModule)
-        if _d2v2_joint:
+        _d2v2_fresh_head = _d2v2_joint and not d2v2_started
+        if _d2v2_joint and not _d2v2_fresh_head:
             _missing: set[str] = set()
             for _sub_sd in ((opt_sd["muon"], opt_sd["adamw"]) if _split_opt else (opt_sd,)):
                 _missing |= d2v2.missing_head_optim_state(_sub_sd, _opt_model)
@@ -2535,20 +2540,21 @@ def _load_checkpoint(
                     "data2vec2 run."
                 )
         try:
-            if _split_opt:
-                set_optimizer_state_dict(
-                    _opt_model, optimizer.muon,
-                    optim_state_dict=opt_sd["muon"], options=_fsdp_opts,
-                )
-                set_optimizer_state_dict(
-                    _opt_model, optimizer.adamw,
-                    optim_state_dict=opt_sd["adamw"], options=_fsdp_opts,
-                )
-            else:
-                set_optimizer_state_dict(
-                    _opt_model, optimizer,
-                    optim_state_dict=opt_sd, options=_fsdp_opts,
-                )
+            with d2v2.skip_head_optim_state(_opt_model, _d2v2_fresh_head):
+                if _split_opt:
+                    set_optimizer_state_dict(
+                        _opt_model, optimizer.muon,
+                        optim_state_dict=opt_sd["muon"], options=_fsdp_opts,
+                    )
+                    set_optimizer_state_dict(
+                        _opt_model, optimizer.adamw,
+                        optim_state_dict=opt_sd["adamw"], options=_fsdp_opts,
+                    )
+                else:
+                    set_optimizer_state_dict(
+                        _opt_model, optimizer,
+                        optim_state_dict=opt_sd, options=_fsdp_opts,
+                    )
         except Exception as exc:
             if _d2v2_joint:
                 # The legacy fallback would attach full (unsharded) state to
@@ -3305,6 +3311,10 @@ def run_pure_pretraining(
     d2v2_head = None
     d2v2_lambda = 0.0
     d2v2_num_layers = int(model.config.num_hidden_layers)
+    # Warm start: MLM-only for d2v2_start_step optimizer steps, then the
+    # teacher is copied from the student. Teacher and head are built now
+    # either way (same sharding/compile, head in the optimizer from step 0).
+    d2v2_start_step = int(getattr(pretrain_config, "d2v2_start_step", 0))
     if d2v2_enabled:
         d2v2_teacher = d2v2.build_teacher(model)
         # Own seed: the global RNG stream (masking, dropout) is the same as in
@@ -3317,7 +3327,8 @@ def run_pure_pretraining(
         d2v2_lambda = d2v2.resolve_lambda(pretrain_config, int(model.config.hidden_size))
         logger.info(
             "data2vec2: lambda=%.4g%s, loss_scale=%g, target=mean of all %d layers "
-            "(instance norm), head=%d layers, EMA %.6g -> %.6g over %d updates",
+            "(instance norm), head=%d layers, EMA %.6g -> %.6g over %d updates, "
+            "start after step %d",
             d2v2_lambda,
             " (auto 0.45/(2*hidden_size))" if pretrain_config.d2v2_lambda is None else "",
             pretrain_config.d2v2_loss_scale,
@@ -3326,6 +3337,7 @@ def run_pure_pretraining(
             pretrain_config.d2v2_ema_decay_start,
             pretrain_config.d2v2_ema_decay_end,
             pretrain_config.d2v2_ema_anneal_steps,
+            d2v2_start_step,
         )
 
     # ---- FP8 (optional) ----
@@ -3479,8 +3491,9 @@ def run_pure_pretraining(
             n_input_shapes=len(max_seqlen_buckets) if max_seqlen_buckets else 1,
         )
         # The data2vec2 teacher forward (no_grad, eval) is a second variant of
-        # every layer frame.
-        * (2 if d2v2_enabled else 1)
+        # every layer frame; a warm start adds the student forward without
+        # return_hidden (before the start) as a third variant of the top frame.
+        * (1 if not d2v2_enabled else 3 if d2v2_start_step > 0 else 2)
     )
     # Must precede every torch.compile call below.
     _maybe_allow_side_effects_under_checkpoint(model.model_config)
@@ -3775,6 +3788,9 @@ def run_pure_pretraining(
     # resume mode (decay resets global_step) restarts the EMA anneal.
     d2v2_ema_updates = 0
     d2v2_last_decay = float("nan")
+    # Persisted too. A fresh run with d2v2_start_step 0 starts at setup (the
+    # teacher is the build-time copy), as in Stage 0.
+    d2v2_started = d2v2_enabled and d2v2_start_step == 0
     if resume_config and resume_config.is_resume:
         _resume_mode = (resume_config.mode or "continue").lower()
         logger.info(
@@ -3789,17 +3805,31 @@ def run_pure_pretraining(
                 f"(it holds {d2v2.DATA2VEC2_STATE_FILE}); resume it with "
                 "data2vec2: true, or start a fresh run instead of resuming."
             )
+        if d2v2_head is not None:
+            # Read first: a checkpoint saved before the warm start has no head
+            # optimizer state.
+            d2v2_started = d2v2.data2vec2_started(resume_config.checkpoint_dir)
+            if _resume_mode == "decay" and not d2v2_started:
+                raise ValueError(
+                    f"Checkpoint {resume_config.checkpoint_dir} was saved before "
+                    f"data2vec2 started (d2v2_start_step={d2v2_start_step} not reached). "
+                    "Resume mode 'decay' resets global_step, so the warm start would "
+                    "be misplaced; resume with mode: continue instead."
+                )
         start_step, start_epoch = _load_checkpoint(
             orig_model, optimizer, scheduler, resume_config.checkpoint_dir,
             device, distributed, load_scheduler=False, distributed_mode=distributed_mode,
-            optim_model=d2v2_optim_module,
+            optim_model=d2v2_optim_module, d2v2_started=d2v2_started,
         )
         if d2v2_head is not None:
             d2v2_ema_updates = d2v2.load_data2vec2_state(
                 resume_config.checkpoint_dir, d2v2_teacher, d2v2_head,
                 fsdp=d2v2_fsdp, device=device,
             )
-            logger.info(f"data2vec2: restored teacher and head ({d2v2_ema_updates} EMA updates)")
+            logger.info(
+                f"data2vec2: restored teacher and head ({d2v2_ema_updates} EMA updates, "
+                f"{'started' if d2v2_started else 'not started yet'})"
+            )
         if device.type == "cuda":
             # _load_checkpoint put the full (unsharded) model and optimizer state
             # dicts on the GPU. Hand their cached blocks back to the driver so
@@ -3976,6 +4006,11 @@ def run_pure_pretraining(
             )
 
     d2v2_extra_flops_per_token = 0.0
+    if d2v2_enabled and not d2v2_started and d2v2_start_step >= total_steps and is_main:
+        logger.warning(
+            "data2vec2: d2v2_start_step=%d >= total_steps=%d, so the latent loss "
+            "never runs in this run (MLM-only).", d2v2_start_step, total_steps,
+        )
 
     # ---- W&B ----
     wandb_enabled = False
@@ -4131,6 +4166,14 @@ def run_pure_pretraining(
     # start_step.
     if d2v2_teacher is not None:
         d2v2.sync_teacher_state(d2v2_teacher, orig_model)
+        # A run resumed from before its start, already at or past the start
+        # step (d2v2_start_step lowered on resume). No forward has run since
+        # the load, so the student is resharded.
+        if not d2v2_started and start_step >= d2v2_start_step:
+            d2v2.start_teacher(d2v2_teacher, orig_model)
+            d2v2_started = True
+            if is_main:
+                logger.info(f"[step {start_step}] data2vec2 started")
 
     # ---- Training loop ----
     model.train()
@@ -4327,6 +4370,7 @@ def run_pure_pretraining(
     def _d2v2_state() -> dict:
         return d2v2.data2vec2_state_dict(
             d2v2_teacher, d2v2_head, ema_updates=d2v2_ema_updates, fsdp=d2v2_fsdp,
+            started=d2v2_started,
         )
 
     # Single entry point for every checkpoint write. The common kwargs are
@@ -4563,7 +4607,7 @@ def run_pure_pretraining(
                     _fpt = _recycling_flops_per_token(_flops_components, _loop_for_flops, bptt=_bptt)
                     _mt64 = microstep_tokens.double() if torch.is_tensor(microstep_tokens) else float(microstep_tokens)
                     window_flops += _fpt * _mt64
-                    if d2v2_enabled:
+                    if d2v2_started:
                         window_flops += d2v2_extra_flops_per_token * _mt64
 
                     sync_ctx = _ddp_sync_context(model, distributed_mode=distributed_mode, sync=sync)
@@ -4596,7 +4640,9 @@ def run_pure_pretraining(
                                     pretrain_config.recycling_bptt, device,
                                 ))
                             d2v2_latent = None
-                            if d2v2_enabled:
+                            # Before the warm start the student runs exactly
+                            # as without data2vec2 (no teacher, no hidden).
+                            if d2v2_started:
                                 # Teacher first: its layer states are freed
                                 # (made into targets) before the student forward.
                                 d2v2_targets = _d2v2_teacher_targets(
@@ -4605,7 +4651,7 @@ def run_pure_pretraining(
                                 )
                                 fwd_kwargs["return_hidden"] = True
                             out = model(**fwd_kwargs)
-                            if d2v2_enabled:
+                            if d2v2_started:
                                 d2v2_mask = batch["labels"].reshape(-1) != -100
                                 d2v2_latent = d2v2.latent_loss(
                                     d2v2_head(out.hidden), d2v2_targets, d2v2_mask,
@@ -4818,7 +4864,7 @@ def run_pure_pretraining(
                     # data2vec2 EMA: right after optimizer.step(), where the
                     # student is resharded (synced backward) and no eval
                     # forward has run since. A skipped step moves nothing.
-                    if d2v2_teacher is not None and not step_skipped:
+                    if d2v2_started and not step_skipped:
                         d2v2_last_decay = d2v2.ema_decay(
                             d2v2_ema_updates,
                             pretrain_config.d2v2_ema_decay_start,
@@ -4827,6 +4873,19 @@ def run_pure_pretraining(
                         )
                         d2v2.ema_update(d2v2_teacher, orig_model, d2v2_last_decay)
                         d2v2_ema_updates += 1
+                    # Warm start, at the same point as the EMA (which it
+                    # replaces for this step): optimizer step d2v2_start_step
+                    # just completed (skipped or not; the copy is valid either
+                    # way). ema_updates stays 0, so the anneal counts from here.
+                    elif (
+                        d2v2_teacher is not None
+                        and not d2v2_started
+                        and upcoming_step >= d2v2_start_step
+                    ):
+                        d2v2.start_teacher(d2v2_teacher, orig_model)
+                        d2v2_started = True
+                        if is_main:
+                            logger.info(f"[step {upcoming_step}] data2vec2 started")
 
                     # MoE routing bias correction: update after each optimizer step.
                     if _moe_layers:
@@ -5013,7 +5072,9 @@ def run_pure_pretraining(
                                 )
                         d2v2_payload: dict = {}
                         d2v2_str = ""
-                        if d2v2_enabled:
+                        # Nothing before the warm start, nor for the window
+                        # that ends at it: the latent has not run yet.
+                        if d2v2_enabled and (d2v2_start_step == 0 or d2v2_window_count > 0):
                             d2v2_payload["d2v2/lambda"] = d2v2_lambda
                             # Decay of the last EMA update applied.
                             d2v2_payload["d2v2/ema_decay"] = d2v2_last_decay
@@ -5213,7 +5274,8 @@ def run_pure_pretraining(
                                 global_step, is_main, wandb_enabled)
                             eval_loop_counts = []
                         # data2vec2 latent metric: non-mixture runs only (Stage 0
-                        # rejects looping, so r_value is None here).
+                        # rejects looping, so r_value is None here), and only
+                        # once data2vec has started (warm start).
                         d2v2_eval_aux = (
                             dict(
                                 teacher=d2v2_teacher, head=d2v2_head,
@@ -5221,7 +5283,7 @@ def run_pure_pretraining(
                                 num_layers=d2v2_num_layers,
                                 loss_scale=pretrain_config.d2v2_loss_scale,
                             )
-                            if d2v2_enabled and not mixture else None
+                            if d2v2_started and not mixture else None
                         )
                         for r_value in eval_loop_counts:
                             eval_loss = _evaluate(

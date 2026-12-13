@@ -1567,6 +1567,7 @@ def _load_pretrain_config(config: Dict[str, Any]) -> PretrainingConfig:
         "debug_memory_snapshot_max_entries",
         "d2v2_ema_anneal_steps",
         "d2v2_head_layers",
+        "d2v2_start_step",
     ):
         if int_key in kwargs and kwargs[int_key] is not None:
             try:

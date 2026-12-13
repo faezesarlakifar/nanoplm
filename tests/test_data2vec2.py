@@ -300,6 +300,34 @@ def test_ema_rejects_mismatched_shapes(tokenizer):
         d2v2.ema_update(other, student, 0.9)
 
 
+def test_start_teacher_copies_params_buffers_and_repo_flag(tokenizer):
+    """Warm start: the teacher becomes an exact copy of the student."""
+    student = _model(tokenizer, seed=0, use_prores=True, prores_T=10,
+                     use_repo=True, repo_after_n_layers=1)
+    teacher = d2v2.build_teacher(_model(tokenizer, seed=1, use_prores=True, prores_T=10,
+                                        use_repo=True, repo_after_n_layers=1))
+    for _, b in student.named_buffers():
+        if b.is_floating_point():
+            b.add_(0.25)
+    student.model.repo_active = not teacher.model.repo_active
+    d2v2.start_teacher(teacher, student)
+    s = dict(student.named_parameters())
+    for n, p in teacher.named_parameters():
+        assert torch.equal(p, s[n]) and p.data_ptr() != s[n].data_ptr(), n
+    assert not any(p.requires_grad for p in teacher.parameters())
+    sb = dict(student.named_buffers())
+    for n, b in teacher.named_buffers():
+        assert torch.equal(b, sb[n]), n
+    assert teacher.model.repo_active == student.model.repo_active
+
+
+def test_anneal_counts_from_the_start():
+    # ema_updates is 0 at the start step, so the first EMA after it uses the
+    # start decay; anneal 0 is the end decay from the first update.
+    assert d2v2.ema_decay(0, 0.9, 0.99, 10) == 0.9
+    assert d2v2.ema_decay(0, 0.5, 0.99, 0) == 0.99
+
+
 def test_segments_packed_with_padded_cu_seqlens_and_dummy_tail():
     # three sequences (3, 2, 4 tokens), a dummy filler of 3, and cu_seqlens
     # right-padded with the repeated end value, as the packed collator does.
@@ -421,6 +449,30 @@ def test_state_round_trip_and_missing_file(tokenizer, tmp_path):
         d2v2.load_data2vec2_state(tmp_path / "nope", teacher2, head2, fsdp=False, device="cpu")
 
 
+def test_state_started_flag_and_version_1_files(tokenizer, tmp_path):
+    model = _model(tokenizer)
+    teacher = d2v2.build_teacher(model)
+    head = d2v2.build_head(32, 2, seed=0)
+    for started in (False, True):
+        d2v2.save_data2vec2_state(
+            d2v2.data2vec2_state_dict(teacher, head, ema_updates=0, fsdp=False,
+                                      started=started), tmp_path)
+        assert d2v2.data2vec2_started(tmp_path) is started
+    # A Stage 0 (version 1) file has no flag: those runs started at setup.
+    state = d2v2.data2vec2_state_dict(teacher, head, ema_updates=3, fsdp=False)
+    state["version"] = 1
+    del state["started"]
+    d2v2.save_data2vec2_state(state, tmp_path)
+    assert d2v2.data2vec2_started(tmp_path) is True
+    assert d2v2.load_data2vec2_state(tmp_path, teacher, head, fsdp=False, device="cpu") == 3
+    # Missing file: True here, load_data2vec2_state raises.
+    assert d2v2.data2vec2_started(tmp_path / "nope") is True
+    state["version"] = 99
+    d2v2.save_data2vec2_state(state, tmp_path)
+    with pytest.raises(RuntimeError, match="version"):
+        d2v2.data2vec2_started(tmp_path)
+
+
 # ---------------------------------------------------------------------------
 # Commit 4: training pipeline (CPU end-to-end; torch.compile made the identity)
 # ---------------------------------------------------------------------------
@@ -441,7 +493,7 @@ def dataset(tmp_path_factory):
 
 
 def _run(monkeypatch, tokenizer, dataset, ckp_dir, steps, resume=None, model_over=None,
-         resume_mode="continue", **over):
+         resume_mode="continue", resume_kw=None, **over):
     import nanoplm.pretraining.pure_pipeline as pp
     from nanoplm.cli.pretrain import _populate_batch_setup
     from nanoplm.data.infra.manifest import read_manifest
@@ -463,7 +515,8 @@ def _run(monkeypatch, tokenizer, dataset, ckp_dir, steps, resume=None, model_ove
     kw.update(over)
     cfg = PretrainingConfig(**kw)
     _populate_batch_setup(cfg)
-    rc = (ResumeConfig(is_resume=True, checkpoint_dir=str(resume), mode=resume_mode)
+    rc = (ResumeConfig(is_resume=True, checkpoint_dir=str(resume), mode=resume_mode,
+                       **(resume_kw or {}))
           if resume else None)
     import torch._dynamo.config as dynamo_config
     saved = {n: getattr(dynamo_config, n)
@@ -474,7 +527,8 @@ def _run(monkeypatch, tokenizer, dataset, ckp_dir, steps, resume=None, model_ove
     finally:
         for n, v in saved.items():
             setattr(dynamo_config, n, v)
-    hits = sorted(Path(ckp_dir).glob("*/checkpoint-stable-end"))
+    phase = "final" if resume and resume_mode == "decay" else "stable-end"
+    hits = sorted(Path(ckp_dir).glob(f"*/checkpoint-{phase}"))
     assert len(hits) == 1, hits
     return hits[0]
 
@@ -646,6 +700,226 @@ def test_e2e_teacher_tracks_prores_and_repo(monkeypatch, tokenizer, dataset, tmp
 
 
 # ---------------------------------------------------------------------------
+# Stage 1: warm start (d2v2_start_step)
+# ---------------------------------------------------------------------------
+
+import contextlib  # noqa: E402
+import logging  # noqa: E402
+
+
+@contextlib.contextmanager
+def _logs():
+    """INFO+ messages of the nanoplm logger (it does not propagate)."""
+    msgs: list[str] = []
+    handler = logging.Handler(level=logging.INFO)
+    handler.emit = lambda r: msgs.append(r.getMessage())
+    lg = logging.getLogger("nanoplm")
+    lg.addHandler(handler)
+    try:
+        yield msgs
+    finally:
+        lg.removeHandler(handler)
+
+
+def _step_lines(msgs):
+    """{step: line} of the per-step training log lines."""
+    import re
+
+    out = {}
+    for m in msgs:
+        hit = re.match(r"\[step (\d+)/\d+\] loss=", m)
+        if hit:
+            out[int(hit.group(1))] = m
+    return out
+
+
+def _spy_start(monkeypatch):
+    calls = []
+    orig = d2v2.start_teacher
+
+    def _start(teacher, student):
+        orig(teacher, student)
+        calls.append(all(torch.equal(p, q) for p, q in
+                         zip(teacher.parameters(), student.parameters())))
+
+    monkeypatch.setattr(d2v2, "start_teacher", _start)
+    return calls
+
+
+def _d2v2_state(ckpt):
+    return torch.load(ckpt / d2v2.DATA2VEC2_STATE_FILE, weights_only=True)
+
+
+_WARM = dict(_ON, d2v2_lambda=0.1)
+
+
+def test_e2e_delayed_start_matches_off_before_start(monkeypatch, tokenizer, dataset, tmp_path):
+    """MLM-only for the first N steps (student bit-identical to data2vec2
+    off), teacher = student at N, the latent from step N + 1."""
+    off2 = _run(monkeypatch, tokenizer, dataset, tmp_path / "off2", 2)
+    off4 = _run(monkeypatch, tokenizer, dataset, tmp_path / "off4", 4)
+    with _logs() as msgs:
+        on = _run(monkeypatch, tokenizer, dataset, tmp_path / "on", 4, save_steps=2,
+                  d2v2_start_step=2, **_WARM)
+    at_start = on.parent / "checkpoint-2"
+    a, b = _student(off2), _student(at_start)
+    assert a.keys() == b.keys()
+    for k in a:
+        assert torch.equal(a[k], b[k]), k
+    # Saved right after the start: the teacher is the student, no EMA yet.
+    state = _d2v2_state(at_start)
+    assert state["started"] is True and state["ema_updates"] == 0
+    for k, v in b.items():
+        assert torch.equal(state["teacher"][k], v), k
+    # The latent changes the student after the start.
+    assert any(not torch.equal(_student(off4)[k], _student(on)[k]) for k in a)
+    assert _d2v2_state(on)["ema_updates"] == 2
+    assert "[step 2] data2vec2 started" in msgs
+    lines = _step_lines(msgs)
+    assert sorted(lines) == [1, 2, 3, 4]
+    for step, line in lines.items():
+        assert ("d2v2=" in line) == (step > 2), line
+
+
+def test_e2e_delayed_start_skips_teacher_hidden_and_ema_before_start(
+        monkeypatch, tokenizer, dataset, tmp_path):
+    import nanoplm.pretraining.pure_pipeline as pp
+
+    seen = {"targets": [], "emas": 0}
+    targets, ema = pp._d2v2_teacher_targets, d2v2.ema_update
+    student = {}
+    build = d2v2.build_teacher
+
+    def _build(m):
+        student["m"] = m
+        return build(m)
+
+    def _targets(*a, **k):
+        seen["targets"].append(student["m"].training)
+        return targets(*a, **k)
+
+    def _ema(*a, **k):
+        seen["emas"] += 1
+        return ema(*a, **k)
+
+    monkeypatch.setattr(d2v2, "build_teacher", _build)
+    monkeypatch.setattr(pp, "_d2v2_teacher_targets", _targets)
+    monkeypatch.setattr(d2v2, "ema_update", _ema)
+    starts = _spy_start(monkeypatch)
+    _run(monkeypatch, tokenizer, dataset, tmp_path / "w", 3, d2v2_start_step=2, **_WARM)
+    # One training teacher forward (step 3; the rest are the final eval's);
+    # start_teacher's own decay-0 ema_update plus one EMA after step 3.
+    assert [t for t in seen["targets"] if t] == [True]
+    assert seen["emas"] == 2
+    assert starts == [True]
+
+
+def _optim_state_count(ckpt):
+    return len(torch.load(ckpt / "optimizer.pt", weights_only=True)["state"])
+
+
+def test_e2e_head_has_no_optimizer_state_before_the_start(monkeypatch, tokenizer, dataset, tmp_path):
+    off = _run(monkeypatch, tokenizer, dataset, tmp_path / "off", 1)
+    on = _run(monkeypatch, tokenizer, dataset, tmp_path / "on", 3, save_steps=1,
+              d2v2_start_step=2, **_WARM)
+    n_student = _optim_state_count(off)
+    n_head = len(list(d2v2.build_head(32, 2, seed=0).parameters()))
+    # Step 2 starts data2vec at its end; the head's first gradient is step 3.
+    assert _optim_state_count(on.parent / "checkpoint-1") == n_student
+    assert _optim_state_count(on.parent / "checkpoint-2") == n_student
+    assert _optim_state_count(on) == n_student + n_head
+    init_head = d2v2.build_head(32, 2, seed=7).state_dict()
+    head2 = _d2v2_state(on.parent / "checkpoint-2")["head"]
+    assert all(torch.equal(head2[k], v) for k, v in init_head.items())  # untouched
+    assert _d2v2_state(on.parent / "checkpoint-1")["started"] is False
+
+
+def test_e2e_resume_before_the_start_starts_at_n(monkeypatch, tokenizer, dataset, tmp_path):
+    with _logs() as msgs:
+        early = _run(monkeypatch, tokenizer, dataset, tmp_path / "a", 2,
+                     d2v2_start_step=4, **_WARM)
+    assert any("d2v2_start_step=4 >= total_steps=2" in m for m in msgs)
+    state = _d2v2_state(early)
+    assert state["started"] is False and state["ema_updates"] == 0
+    assert not any("data2vec2 started" in m for m in msgs)
+
+    starts = _spy_start(monkeypatch)
+    with _logs() as msgs:
+        ckpt = _run(monkeypatch, tokenizer, dataset, tmp_path / "b", 6, resume=early,
+                    d2v2_start_step=4, **_WARM)
+    assert starts == [True]
+    assert "[step 4] data2vec2 started" in msgs
+    assert not any("d2v2_start_step=4 >=" in m for m in msgs)
+    state = _d2v2_state(ckpt)
+    assert state["started"] is True and state["ema_updates"] == 2
+    lines = _step_lines(msgs)
+    assert sorted(lines) == [3, 4, 5, 6]
+    for step, line in lines.items():
+        assert ("d2v2=" in line) == (step > 4), line
+
+
+def test_e2e_decay_resume_before_the_start_raises(monkeypatch, tokenizer, dataset, tmp_path):
+    """Decay resets global_step, so a not-yet-started checkpoint is refused
+    before any model or optimizer state is loaded."""
+    import nanoplm.pretraining.pure_pipeline as pp
+
+    early = _run(monkeypatch, tokenizer, dataset, tmp_path / "a", 2,
+                 d2v2_start_step=4, **_WARM)
+    assert _d2v2_state(early)["started"] is False
+
+    loads = []
+    monkeypatch.setattr(pp, "_load_checkpoint", lambda *a, **k: loads.append(1))
+    with pytest.raises(ValueError, match=r"saved before data2vec2 started "
+                       r"\(d2v2_start_step=4 not reached\).*mode: continue"):
+        _run(monkeypatch, tokenizer, dataset, tmp_path / "b", 6, resume=early,
+             resume_mode="decay", resume_kw=dict(decay_steps=2, lr_decay_to_fraction=0.1),
+             d2v2_start_step=4, **_WARM)
+    assert loads == []
+
+
+@pytest.mark.parametrize("mode", ["continue", "decay"])
+def test_e2e_resume_after_the_start_keeps_the_teacher(monkeypatch, tokenizer, dataset, tmp_path, mode):
+    """No re-copy and the EMA count goes on, also when a decay resume resets
+    global_step below d2v2_start_step."""
+    started = _run(monkeypatch, tokenizer, dataset, tmp_path / "a", 4,
+                   d2v2_start_step=2, **_WARM)
+    state = _d2v2_state(started)
+    assert state["started"] is True and state["ema_updates"] == 2
+
+    starts = _spy_start(monkeypatch)
+    decays = []
+    orig = d2v2.ema_update
+
+    def _ema(teacher, student, decay):
+        decays.append(decay)
+        return orig(teacher, student, decay)
+
+    monkeypatch.setattr(d2v2, "ema_update", _ema)
+    resume_kw = dict(decay_steps=2, lr_decay_to_fraction=0.1) if mode == "decay" else None
+    with _logs() as msgs:
+        ckpt = _run(monkeypatch, tokenizer, dataset, tmp_path / "b", 6, resume=started,
+                    resume_mode=mode, resume_kw=resume_kw, d2v2_start_step=2, **_WARM)
+    assert starts == []
+    assert not any("data2vec2 started" in m for m in msgs)
+    assert _d2v2_state(ckpt)["ema_updates"] == 4
+    assert decays == pytest.approx([0.9, 0.9])  # anneal (2 updates) already done
+    assert all("d2v2=" in line for line in _step_lines(msgs).values())
+
+
+def test_e2e_start_step_zero_starts_at_setup(monkeypatch, tokenizer, dataset, tmp_path):
+    """d2v2_start_step 0 is Stage 0: teacher = the build-time copy, no
+    start_teacher call, latent from step 1."""
+    starts = _spy_start(monkeypatch)
+    with _logs() as msgs:
+        ckpt = _run(monkeypatch, tokenizer, dataset, tmp_path / "z", 2, **_WARM)
+    assert starts == []
+    assert not any("data2vec2 started" in m for m in msgs)
+    state = _d2v2_state(ckpt)
+    assert state["started"] is True and state["ema_updates"] == 2
+    assert all("d2v2=" in line for line in _step_lines(msgs).values())
+
+
+# ---------------------------------------------------------------------------
 # Commit 5: eval metric
 # ---------------------------------------------------------------------------
 
@@ -678,6 +952,92 @@ def test_e2e_eval_reports_latent_and_keeps_the_mlm_eval_loss(monkeypatch, tokeni
         assert aux_off is None
         assert mlm_on == mlm_off  # same student at lambda 0, same eval masks
         assert aux_on is not None and math.isfinite(aux_on) and aux_on > 0
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: eval metric and the FSDP-path optimizer restore before the start
+# ---------------------------------------------------------------------------
+
+
+def test_e2e_eval_latent_only_once_started(monkeypatch, tokenizer, dataset, tmp_path):
+    seen = _spy_evaluate(monkeypatch)
+    _run(monkeypatch, tokenizer, dataset, tmp_path / "w", 4, eval_steps=1,
+         d2v2_start_step=2, **_WARM)
+    # Evals at steps 1..4 (+ the final one): no latent before the start,
+    # then at every eval from the start step on.
+    aux = [a for _, a in seen]
+    assert len(aux) >= 4
+    assert aux[0] is None
+    assert all(a is not None and math.isfinite(a) for a in aux[1:])
+
+
+def _joint_optim_checkpoint(tokenizer, tmp_path, head_steps: bool):
+    """A checkpoint dir whose optimizer.pt is FQN-keyed, as FSDP saves it;
+    the head has optimizer state only if ``head_steps``."""
+    from torch.distributed.checkpoint.state_dict import (
+        StateDictOptions,
+        get_optimizer_state_dict,
+    )
+
+    model = _model(tokenizer)
+    head = d2v2.build_head(32, 2, seed=0)
+    opt = torch.optim.AdamW(list(d2v2.OptimizerParamView(model, head).parameters()))
+    batch, _ = _batch(tokenizer)
+    out = model(**batch, return_hidden=head_steps)
+    loss = out.loss + (head(out.hidden).pow(2).mean() if head_steps else 0.0)
+    loss.backward()
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+    joint = d2v2.JointStateModule(model, head)
+    osd = get_optimizer_state_dict(joint, opt, options=StateDictOptions(full_state_dict=True))
+    assert any(k.startswith(d2v2.HEAD_PREFIX) for k in osd["state"]) == head_steps
+    torch.save(model.state_dict(), tmp_path / "pytorch_model.bin")
+    torch.save(osd, tmp_path / "optimizer.pt")
+    return model, opt
+
+
+def _load_on_the_fsdp_path(monkeypatch, tokenizer, ckpt, started):
+    """_load_checkpoint's FSDP branch (FQN-keyed optimizer restore through
+    JointStateModule) on plain CPU modules: only the is_initialized gate is
+    faked, no collective runs on this path."""
+    import nanoplm.pretraining.pure_pipeline as pp
+
+    monkeypatch.setattr(pp.dist, "is_initialized", lambda: True)
+    model = _model(tokenizer, seed=5)
+    head = d2v2.build_head(32, 2, seed=5)
+    opt = torch.optim.AdamW(list(d2v2.OptimizerParamView(model, head).parameters()))
+    joint = d2v2.JointStateModule(model, head)
+    pp._load_checkpoint(model, opt, None, ckpt, "cpu", distributed=True,
+                        load_scheduler=False, distributed_mode="fsdp",
+                        optim_model=joint, d2v2_started=started)
+    return model, head, opt
+
+
+def test_resume_before_the_start_restores_the_student_and_leaves_the_head_fresh(
+        monkeypatch, tokenizer, tmp_path):
+    saved_model, saved_opt = _joint_optim_checkpoint(tokenizer, tmp_path, head_steps=False)
+    model, head, opt = _load_on_the_fsdp_path(monkeypatch, tokenizer, tmp_path, started=False)
+    for p, q in zip(model.parameters(), saved_model.parameters()):
+        assert torch.equal(opt.state[p]["exp_avg"], saved_opt.state[q]["exp_avg"])
+        assert torch.equal(opt.state[p]["step"], saved_opt.state[q]["step"])
+    # No zero state from torch's _init_optim_state either: as never stepped.
+    assert not any(p in opt.state for p in head.parameters())
+    assert all(p.requires_grad for p in head.parameters())
+
+
+def test_resume_after_the_start_still_requires_head_optimizer_state(
+        monkeypatch, tokenizer, tmp_path):
+    _joint_optim_checkpoint(tokenizer, tmp_path, head_steps=False)
+    with pytest.raises(RuntimeError, match="has no state for"):
+        _load_on_the_fsdp_path(monkeypatch, tokenizer, tmp_path, started=True)
+
+
+def test_resume_after_the_start_restores_head_optimizer_state(monkeypatch, tokenizer, tmp_path):
+    _, saved_opt = _joint_optim_checkpoint(tokenizer, tmp_path, head_steps=True)
+    _, head, opt = _load_on_the_fsdp_path(monkeypatch, tokenizer, tmp_path, started=True)
+    saved_head = list(saved_opt.state.values())[-len(list(head.parameters())):]
+    for p, st in zip(head.parameters(), saved_head):
+        assert torch.equal(opt.state[p]["exp_avg"], st["exp_avg"])
 
 
 class _FakeFSDP:

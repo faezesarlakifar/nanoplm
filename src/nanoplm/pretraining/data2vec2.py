@@ -17,6 +17,7 @@ Everything here is pure (no pipeline state) and runs on CPU.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 from pathlib import Path
 from typing import Iterator, Optional, Sequence
@@ -27,7 +28,10 @@ import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 
 DATA2VEC2_STATE_FILE = "data2vec2_state.pt"
-_STATE_VERSION = 1
+# 2 adds ``started`` (warm start); a version 1 file is from a run that
+# started at setup.
+_STATE_VERSION = 2
+_SUPPORTED_STATE_VERSIONS = (1, 2)
 HEAD_PREFIX = "d2v2_head."
 # Head init is drawn from its own seeded stream so turning data2vec2 on does
 # not shift the global RNG (dropout, masking) of the student.
@@ -206,6 +210,17 @@ def ema_update(teacher: nn.Module, student: nn.Module, decay: float) -> None:
         )
     if t_list:
         torch._foreach_lerp_(t_list, [s.to(torch.float32) for s in s_list], 1.0 - float(decay))
+
+
+def start_teacher(teacher: nn.Module, student: nn.Module) -> None:
+    """Warm start: make the teacher an exact copy of the student.
+
+    ``ema_update`` at decay 0 (same shard pairing and fp32 check), then the
+    buffers and RePO flag. Same call site rules as the EMA: right after an
+    optimizer step, never after an eval forward.
+    """
+    ema_update(teacher, student, 0.0)
+    sync_teacher_state(teacher, student)
 
 
 # ---------------------------------------------------------------------------
@@ -391,9 +406,10 @@ class JointStateModule(nn.Module):
 def missing_head_optim_state(optim_sd: dict, joint: nn.Module) -> set[str]:
     """FQNs of head params a full (FQN-keyed) optimizer state dict lacks.
 
-    The head has a gradient from the first step, so a checkpoint written by a
-    data2vec2 run always holds its state; a gap means the checkpoint is not
-    from such a run, and the caller raises.
+    Once data2vec has started the head has a gradient every step, so a
+    checkpoint written after the start always holds its state; a gap means
+    the checkpoint is not from such a run, and the caller raises. Before the
+    start (warm start) the gap is expected: see ``skip_head_optim_state``.
     """
     from torch.distributed.checkpoint.state_dict import _get_fqns
 
@@ -406,6 +422,30 @@ def missing_head_optim_state(optim_sd: dict, joint: nn.Module) -> set[str]:
             if fqn.startswith(HEAD_PREFIX) and fqn not in state:
                 missing.add(fqn)
     return missing
+
+
+@contextlib.contextmanager
+def skip_head_optim_state(joint: nn.Module, skip: bool):
+    """Leave the head out of an FQN-keyed optimizer state restore.
+
+    A checkpoint saved before the warm start has no head state.
+    ``set_optimizer_state_dict`` raises (KeyError) for a trainable param
+    without state, and would otherwise give the head the zero state of its
+    ``_init_optim_state`` step. It skips params with ``requires_grad=False``,
+    so the head is frozen for the restore and starts fresh, as in a run
+    that was never interrupted.
+    """
+    head = getattr(joint, HEAD_PREFIX[:-1]) if skip else None
+    if head is None:
+        yield
+        return
+    flags = [p.requires_grad for p in head.parameters()]
+    head.requires_grad_(False)
+    try:
+        yield
+    finally:
+        for p, flag in zip(head.parameters(), flags):
+            p.requires_grad_(flag)
 
 
 # ---------------------------------------------------------------------------
@@ -427,15 +467,18 @@ def _module_state(module: nn.Module, fsdp: bool) -> dict:
 
 
 def data2vec2_state_dict(
-    teacher: nn.Module, head: nn.Module, *, ema_updates: int, fsdp: bool
+    teacher: nn.Module, head: nn.Module, *, ema_updates: int, fsdp: bool,
+    started: bool = True,
 ) -> dict:
-    """Teacher + head + EMA step count. Under FSDP this is collective: call it
-    on every rank, save on rank 0."""
+    """Teacher + head + EMA step count + whether data2vec has started (warm
+    start). ``ema_updates`` counts only updates after the start. Under FSDP
+    this is collective: call it on every rank, save on rank 0."""
     return {
         "version": _STATE_VERSION,
         "teacher": _module_state(teacher, fsdp),
         "head": _module_state(head, fsdp),
         "ema_updates": int(ema_updates),
+        "started": bool(started),
     }
 
 
@@ -474,9 +517,28 @@ def load_data2vec2_state(
             "by a data2vec2 run, so its teacher and head cannot be restored."
         )
     state = torch.load(path, map_location=device, weights_only=True)
-    version = state.get("version")
-    if version != _STATE_VERSION:
-        raise RuntimeError(f"{path}: unsupported data2vec2 state version {version!r}.")
+    _check_version(state, path)
     _load_module_state(teacher, state["teacher"], fsdp)
     _load_module_state(head, state["head"], fsdp)
     return int(state["ema_updates"])
+
+
+def _check_version(state: dict, path) -> None:
+    version = state.get("version")
+    if version not in _SUPPORTED_STATE_VERSIONS:
+        raise RuntimeError(f"{path}: unsupported data2vec2 state version {version!r}.")
+
+
+def data2vec2_started(checkpoint_dir) -> bool:
+    """``started`` of the checkpoint's ``data2vec2_state.pt``.
+
+    True for a version 1 file (Stage 0 runs start at setup) and when the file
+    is missing (``load_data2vec2_state`` raises for that). Memory-mapped, so
+    the teacher weights are not read.
+    """
+    path = Path(checkpoint_dir) / DATA2VEC2_STATE_FILE
+    if not path.exists():
+        return True
+    state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    _check_version(state, path)
+    return bool(state.get("started", True))

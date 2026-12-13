@@ -318,6 +318,7 @@ class PretrainingConfig:
     d2v2_ema_decay_end: float = 0.99999
     d2v2_ema_anneal_steps: int = 100000      # linear start -> end over this many EMA updates
     d2v2_head_layers: int = 2                # regression MLP on the student's final hidden
+    d2v2_start_step: int = 0                 # MLM-only optimizer steps before data2vec starts (warm start)
 
     def __post_init__(self) -> None:
         for name in (
@@ -533,7 +534,7 @@ class PretrainingConfig:
             if not 0.0 <= v <= 1.0:
                 raise ValueError(f"{name} must be in [0, 1], got {v}")
 
-        for name in ("d2v2_ema_anneal_steps", "d2v2_head_layers"):
+        for name in ("d2v2_ema_anneal_steps", "d2v2_head_layers", "d2v2_start_step"):
             try:
                 setattr(self, name, int(getattr(self, name)))
             except (TypeError, ValueError) as exc:
@@ -544,6 +545,10 @@ class PretrainingConfig:
             )
         if self.d2v2_head_layers < 1:
             raise ValueError(f"d2v2_head_layers must be >= 1, got {self.d2v2_head_layers}")
+        # A start past the run's total steps is allowed (the pipeline warns:
+        # the total is only known once the batch size is resolved).
+        if self.d2v2_start_step < 0:
+            raise ValueError(f"d2v2_start_step must be >= 0, got {self.d2v2_start_step}")
 
         # The teacher is a second model; TE fp8 modules would need their own
         # recipe state per model and are not supported.

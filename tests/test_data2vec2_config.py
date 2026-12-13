@@ -29,6 +29,7 @@ def test_defaults_off():
     assert cfg.d2v2_ema_decay_end == 0.99999
     assert cfg.d2v2_ema_anneal_steps == 100000
     assert cfg.d2v2_head_layers == 2
+    assert cfg.d2v2_start_step == 0
 
 
 def test_off_leaves_other_fields_unchanged():
@@ -109,11 +110,25 @@ def test_zero_anneal_steps_allowed():
         ("d2v2_ema_anneal_steps", "abc"),
         ("d2v2_head_layers", 0),
         ("d2v2_head_layers", None),
+        ("d2v2_start_step", -1),
+        ("d2v2_start_step", "abc"),
+        ("d2v2_start_step", None),
     ],
 )
 def test_rejects_invalid_values(field, value):
     with pytest.raises(ValueError, match=field):
         PretrainingConfig(dataset_dir="/tmp", **{field: value})
+
+
+def test_start_step_yaml_string_is_coerced():
+    cfg = _load_pretrain_config({**_RAW, "data2vec2": True, "d2v2_start_step": "500"})
+    assert cfg.d2v2_start_step == 500 and isinstance(cfg.d2v2_start_step, int)
+
+
+@pytest.mark.parametrize("value", [0, 1, 10**9])
+def test_start_step_accepts_non_negative(value):
+    # Past the run's total steps is allowed; the pipeline only warns.
+    assert PretrainingConfig(dataset_dir="/tmp", d2v2_start_step=value).d2v2_start_step == value
 
 
 def test_rejects_fp8():
