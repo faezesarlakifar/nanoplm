@@ -680,6 +680,96 @@ def test_e2e_eval_reports_latent_and_keeps_the_mlm_eval_loss(monkeypatch, tokeni
         assert aux_on is not None and math.isfinite(aux_on) and aux_on > 0
 
 
+class _FakeFSDP:
+    """Stand-in for an FSDP2 root (patched in as ``pp.FSDPModule``): an
+    unshard swaps new Parameter objects onto the modules, as FSDPParam.
+    to_unsharded does; reshard() swaps the sharded (optimizer) ones back."""
+
+    def fake_unshard(self):
+        if getattr(self, "_fake_sharded", None) is None:
+            self._fake_sharded = {}
+            for m in self.modules():
+                for n, p in list(m._parameters.items()):
+                    if p is not None:
+                        self._fake_sharded[(m, n)] = p
+                        m._parameters[n] = torch.nn.Parameter(p.detach().clone())
+
+    def reshard(self):
+        for (m, n), p in (getattr(self, "_fake_sharded", None) or {}).items():
+            m._parameters[n] = p
+        self._fake_sharded = None
+
+
+def _fake_fsdp_head(monkeypatch, head, unshard_on_forward=False):
+    import nanoplm.pretraining.pure_pipeline as pp
+
+    monkeypatch.setattr(pp, "FSDPModule", _FakeFSDP)
+    head.__class__ = type("FakeFSDPHead", (_FakeFSDP, type(head)), {})
+    if unshard_on_forward:  # reshard_after_forward=False root: stays unsharded
+        head.register_forward_pre_hook(lambda m, a: m.fake_unshard())
+    return head
+
+
+def _stepped_joint(tokenizer):
+    model = _model(tokenizer)
+    head = d2v2.build_head(32, 2, seed=0)
+    opt = torch.optim.AdamW(list(d2v2.OptimizerParamView(model, head).parameters()))
+    batch, _ = _batch(tokenizer)
+    out = model(**batch, return_hidden=True)
+    (out.loss + head(out.hidden).pow(2).mean()).backward()
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+    return model, head, opt
+
+
+def test_save_after_eval_reshards_the_unsharded_head(monkeypatch, tokenizer, tmp_path):
+    """Crash at the step-5000 save right after eval: the head (its own FSDP
+    root, reshard_after_forward=False) kept its unsharded params from the
+    eval forward, so get_optimizer_state_dict found no FQN for its state."""
+    from torch.distributed.checkpoint.state_dict import (
+        StateDictOptions,
+        get_optimizer_state_dict,
+    )
+
+    import nanoplm.pretraining.pure_pipeline as pp
+
+    model, head, opt = _stepped_joint(tokenizer)
+    _fake_fsdp_head(monkeypatch, head)
+    joint = d2v2.JointStateModule(model, head)
+    head.fake_unshard()
+    with pytest.raises(KeyError):  # the bug, without the reshard
+        get_optimizer_state_dict(joint, opt, options=StateDictOptions(full_state_dict=True))
+
+    seen = {}
+    real = pp.get_optimizer_state_dict
+
+    def spy(m, o, options):
+        seen["sharded"] = head._fake_sharded is None
+        return real(m, o, options=StateDictOptions(full_state_dict=True))
+
+    monkeypatch.setattr(pp, "get_optimizer_state_dict", spy)
+    monkeypatch.setattr(pp, "get_model_state_dict", lambda m, options: {})
+    pp._save_checkpoint(model, opt, None, 1, 0, str(tmp_path), 1, 1, 1,
+                        distributed=True, is_main=False, distributed_mode="fsdp",
+                        optim_model=joint)
+    assert seen["sharded"] is True
+
+
+def test_evaluate_reshards_the_fsdp_head_after_the_latent_metric(monkeypatch, tokenizer):
+    import nanoplm.pretraining.pure_pipeline as pp
+
+    model, head, opt = _stepped_joint(tokenizer)
+    _fake_fsdp_head(monkeypatch, head, unshard_on_forward=True)
+    sharded = [p for p in head.parameters()]
+    teacher = d2v2.build_teacher(_model(tokenizer, seed=1))
+    aux = dict(teacher=teacher, head=head, teacher_fsdp_units=[], num_layers=3, loss_scale=1.0)
+    batches = [_batch(tokenizer, seed=s)[0] for s in range(2)]
+    pp._evaluate(model, batches, torch.device("cpu"), False, None, d2v2_aux=aux)
+    assert math.isfinite(aux["loss"])
+    assert head._fake_sharded is None
+    assert all(p is q for p, q in zip(head.parameters(), sharded))
+
+
 # ---------------------------------------------------------------------------
 # 2-rank FSDP (GPU only; run on the cluster)
 # ---------------------------------------------------------------------------
@@ -749,7 +839,42 @@ def _fsdp_worker(rank, world, port, out_dir):
         t2 = dict(teacher2.named_parameters())
         for name, tp in teacher.named_parameters():
             assert torch.equal(tp.full_tensor(), t2[name].full_tensor()), name
+
+        # Save right after an eval (the step-5000 crash): the head is its own
+        # FSDP root with reshard_after_forward=False, so its no-grad eval
+        # forward leaves it unsharded; the optimizer state dict through the
+        # JointStateModule must still find every param's FQN.
+        fhead = d2v2.build_head(32, 2, seed=0).cuda()
+        pp._dp_wrap(fhead, mesh=mesh, reshard_after_forward=False)
+        joint = d2v2.JointStateModule(student, fhead)
+        opt = torch.optim.AdamW(list(d2v2.OptimizerParamView(student, fhead).parameters()))
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: 1.0)
+
+        def train_step():
+            out = student(**fwd, return_hidden=True)
+            (out.loss + fhead(out.hidden).pow(2).mean()).backward()
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+
+        def save(step):
+            pp._save_checkpoint(student, opt, sched, step, 0, out_dir, 1, 1, 1,
+                                distributed=True, is_main=rank == 0,
+                                distributed_mode="fsdp", optim_model=joint)
+
+        train_step()
+        aux = dict(teacher=teacher, head=fhead, teacher_fsdp_units=units,
+                   num_layers=3, loss_scale=1.0)
+        pp._evaluate(student, [batch], torch.device("cuda", rank), True, None, d2v2_aux=aux)
+        save(1)
+        # The _save_checkpoint guard alone: a head forward with no reshard.
+        with torch.inference_mode():
+            fhead(student(**fwd, return_hidden=True).hidden.float())
+        save(2)
+        train_step()  # training after eval/save re-unshards normally
+        save(3)
         if rank == 0:
+            osd = torch.load(Path(out_dir, "checkpoint-3", "optimizer.pt"), weights_only=False)
+            assert any(k.startswith(d2v2.HEAD_PREFIX) for k in osd["state"])
             Path(out_dir, "ok").write_text("ok")
     finally:
         dist.destroy_process_group()

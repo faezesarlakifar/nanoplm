@@ -2147,6 +2147,13 @@ def _evaluate(
             total_latent += latent.item() * bs
             del d2v2_targets
 
+    # The head is its own FSDP root: with reshard_after_forward=False its
+    # eval forwards leave it unsharded (no backward reshards it), and the
+    # optimizer state-dict API maps params by identity, so a checkpoint
+    # right after eval would find the unsharded params.
+    if d2v2_aux is not None and isinstance(d2v2_aux["head"], FSDPModule):
+        d2v2_aux["head"].reshard()
+
     if distributed and dist.is_initialized():
         stats = torch.tensor([total_loss, total_samples, total_latent], device=device)
         dist.all_reduce(stats, op=dist.ReduceOp.SUM)
@@ -2292,6 +2299,14 @@ def _save_checkpoint(
         _fsdp_opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
         model_sd = get_model_state_dict(model, options=_fsdp_opts)
         _opt_model = model if optim_model is None else optim_model
+        # get_optimizer_state_dict maps optimizer params to FQNs by identity
+        # through named_parameters(), so every FSDP unit must be sharded.
+        # The state-dict hooks above reshard ``model`` only; an extra root in
+        # ``optim_model`` (the data2vec2 head) left unsharded by a no-grad
+        # forward would raise KeyError. reshard() is a no-op when sharded.
+        for _m in _opt_model.modules():
+            if isinstance(_m, FSDPModule):
+                _m.reshard()
         if isinstance(optimizer, MuonAdamWGroup):
             opt_sd = {
                 "muon": get_optimizer_state_dict(_opt_model, optimizer.muon, options=_fsdp_opts),
