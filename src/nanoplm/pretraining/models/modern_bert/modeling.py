@@ -2177,7 +2177,32 @@ class ModernBertModel(nn.Module):
         _position_ids: Optional[torch.Tensor] = None,
         loop_count: "torch.Tensor | int | None" = None,
         recycling_bptt: Optional[int] = None,
-    ) -> torch.Tensor:
+        return_layer_states_k: int = 0,
+    ) -> "torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]":
+        """Encoder forward.
+
+        ``return_layer_states_k`` (a static Python int) > 0 also returns the
+        outputs of the last K layers (residual stream before ``final_norm``),
+        oldest first, as ``(hidden, states)``. Used for data2vec targets.
+        """
+        n_states = int(return_layer_states_k)
+        if n_states > 0:
+            if self.config.use_mhc_lite or self.config.use_loopie:
+                raise ValueError(
+                    "return_layer_states_k is not supported with mHC-lite or Loopie."
+                )
+            if self.config.recycling_loop_count > 1 or loop_count is not None:
+                raise NotImplementedError(
+                    "return_layer_states_k is not supported with recycling yet."
+                )
+            if n_states > len(self.layers):
+                raise ValueError(
+                    f"return_layer_states_k={n_states} exceeds the "
+                    f"{len(self.layers)} encoder layers."
+                )
+        first_state_layer = len(self.layers) - n_states
+        layer_states: list[torch.Tensor] = []
+
         # ---- varlen (flash-attention) path --------------------------------
         if _cu_seqlens is not None:
             device = input_ids.device
@@ -2395,12 +2420,15 @@ class ModernBertModel(nn.Module):
                             prores_alpha=alpha,
                             loop_count=loop_count,
                         )
+                    if i >= first_state_layer:
+                        layer_states.append(x)
 
             if self.config.use_mhc_lite:
                 x = self._mhc_readout(x)
-            return run_flush(
+            out = run_flush(
                 self._cpu_offload_flush, self.final_norm_tap(self.final_norm(x))
             )
+            return (out, layer_states) if n_states > 0 else out
 
         # ---- SDPA (fallback) path -----------------------------------------
         _, seq_len = input_ids.shape
@@ -2604,18 +2632,25 @@ class ModernBertModel(nn.Module):
                         prores_alpha=alpha,
                         loop_count=loop_count,
                     )
+                if i >= first_state_layer:
+                    layer_states.append(x)
 
         if self.config.use_mhc_lite:
             x = self._mhc_readout(x)
-        return run_flush(
+        out = run_flush(
             self._cpu_offload_flush, self.final_norm_tap(self.final_norm(x))
         )
+        return (out, layer_states) if n_states > 0 else out
 
 
 @dataclass
 class MLMOutput:
     loss: Optional[torch.Tensor]
-    logits: torch.Tensor
+    logits: Optional[torch.Tensor]
+    # data2vec only (None otherwise). Both are flattened to (N, hidden) with
+    # N = labels.numel(), row i aligned with labels.reshape(-1)[i].
+    hidden: Optional[torch.Tensor] = None
+    layer_states: Optional[list] = None
 
     def __getitem__(self, key: str):
         return getattr(self, key)
@@ -2889,7 +2924,19 @@ class ModernBertForMaskedLM(nn.Module):
         loop_count: "torch.Tensor | int | None" = None,
         recycling_bptt: Optional[int] = None,
         num_valid_tokens: Optional[torch.Tensor] = None,
+        return_hidden: bool = False,
+        return_layer_states_k: int = 0,
     ) -> MLMOutput:
+        """MLM forward.
+
+        data2vec options (static Python values, defaults leave the output
+        unchanged): ``return_hidden`` adds the final hidden state to the
+        output; ``return_layer_states_k`` > 0 is the teacher path: it returns
+        only the last K layer outputs plus the final hidden, skipping the head,
+        logits and loss. Both are flattened to align with
+        ``labels.reshape(-1)`` / ``input_ids.reshape(-1)``.
+        """
+        n_states = int(return_layer_states_k)
         # Reset the per-layer MoE bookkeeping that MoELayer.forward accumulates
         # (aux loss, execution count, expert counts). Doing it once here, before
         # any path branches, is what makes the accumulation safe when a layer
@@ -2922,8 +2969,13 @@ class ModernBertForMaskedLM(nn.Module):
                 _position_ids=position_ids,
                 loop_count=loop_count,
                 recycling_bptt=recycling_bptt,
+                return_layer_states_k=n_states,
             )
             # x: (F, hidden) where F is fixed flat length
+            if n_states > 0:
+                x, states = x
+                return MLMOutput(loss=None, logits=None, hidden=x, layer_states=states)
+            hidden = x if return_hidden else None
 
             if labels is not None:
                 logits = self._lm_logits(x)
@@ -2950,7 +3002,7 @@ class ModernBertForMaskedLM(nn.Module):
                 logits = self._lm_logits(x)
                 loss = None
 
-            return MLMOutput(loss=loss, logits=logits)
+            return MLMOutput(loss=loss, logits=logits, hidden=hidden)
 
         use_varlen = (
             _HAS_FLASH_VARLEN and input_ids.is_cuda and attention_mask is not None
@@ -2985,8 +3037,22 @@ class ModernBertForMaskedLM(nn.Module):
                 _position_ids=position_ids,
                 loop_count=loop_count,
                 recycling_bptt=recycling_bptt,
+                return_layer_states_k=n_states,
             )
             # x: (total_tokens, hidden) — flat, no padding
+
+            def _label_aligned(t: torch.Tensor) -> torch.Tensor:
+                return _pad_output(t, indices, batch, seq_len).reshape(batch * seq_len, -1)
+
+            if n_states > 0:
+                x, states = x
+                return MLMOutput(
+                    loss=None,
+                    logits=None,
+                    hidden=_label_aligned(x),
+                    layer_states=[_label_aligned(t) for t in states],
+                )
+            hidden = _label_aligned(x) if return_hidden else None
 
             if self.sparse_prediction and labels is not None:
                 flat_labels = labels.view(-1)[indices]
@@ -3006,7 +3072,7 @@ class ModernBertForMaskedLM(nn.Module):
                 logits = _pad_output(logits, indices, batch, seq_len)
                 loss = None
 
-            return MLMOutput(loss=loss, logits=logits)
+            return MLMOutput(loss=loss, logits=logits, hidden=hidden)
 
         # ---- SDPA (fallback) path -----------------------------------------
         x = self.model(
@@ -3014,7 +3080,17 @@ class ModernBertForMaskedLM(nn.Module):
             attention_mask=attention_mask,
             loop_count=loop_count,
             recycling_bptt=recycling_bptt,
+            return_layer_states_k=n_states,
         )
+        if n_states > 0:
+            x, states = x
+            return MLMOutput(
+                loss=None,
+                logits=None,
+                hidden=x.reshape(-1, x.shape[-1]),
+                layer_states=[t.reshape(-1, t.shape[-1]) for t in states],
+            )
+        hidden = x.reshape(-1, x.shape[-1]) if return_hidden else None
 
         if self.sparse_prediction and labels is not None:
             flat_labels = labels.view(-1)
@@ -3038,7 +3114,7 @@ class ModernBertForMaskedLM(nn.Module):
                     ignore_index=self.sparse_pred_ignore_index,
                 )
 
-        return MLMOutput(loss=loss, logits=logits)
+        return MLMOutput(loss=loss, logits=logits, hidden=hidden)
 
     def num_parameters(self, only_trainable: bool = True) -> int:
         return sum(

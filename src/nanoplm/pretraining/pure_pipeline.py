@@ -96,6 +96,7 @@ from nanoplm.pretraining.optim import (
     MuonAdamWGroup,
 )
 from nanoplm.pretraining.config import PretrainingConfig, ResumeConfig
+from nanoplm.pretraining import data2vec2 as d2v2
 from nanoplm.pretraining.utils import (
     batch_rounding_warning,
     check_num_workers_agree,
@@ -887,6 +888,80 @@ def _fully_shard_root_groups(
         _dp_wrap(model.decoder, mesh=mesh, reshard_after_forward=reshard_after_forward, **fsdp_kwargs)
     _dp_wrap(model.model.final_norm, mesh=mesh, reshard_after_forward=reshard_after_forward, **fsdp_kwargs)
     _dp_wrap(model.head, mesh=mesh, reshard_after_forward=reshard_after_forward, **fsdp_kwargs)
+
+
+def _shard_for_training(
+    model: PureProtModernBertMLM,
+    *,
+    mesh,
+    fsdp_kwargs: dict,
+    reshard_after_forward: bool,
+    sublayer: bool,
+) -> None:
+    """FSDP2-wrap one MLM model: layers, root groups, then the root.
+
+    Used for the student and the data2vec2 teacher alike, so both get the same
+    units and therefore the same per-rank shards.
+    """
+    encoder = model.model
+    recycling_active = int(getattr(encoder.config, "recycling_loop_count", 1) or 1) > 1
+    # Huginn recycling calls each recurrent layer once per iteration, so
+    # per-layer sharding would re-all-gather it every iteration. Leaving
+    # those layers to the root FSDP group buys one unshard for the whole
+    # forward/backward and a single reduce-scatter for the accumulated
+    # gradients.
+    recurrent_ids = (
+        {id(l) for l in getattr(encoder, "recurrent_layers", [])}
+        if recycling_active
+        else set()
+    )
+    for layer in encoder.layers:
+        if id(layer) in recurrent_ids:
+            continue
+        _fully_shard_transformer_layer(
+            layer,
+            mesh=mesh,
+            fsdp_kwargs=fsdp_kwargs,
+            reshard_after_forward=reshard_after_forward,
+            sublayer=sublayer,
+        )
+    _fully_shard_root_groups(
+        model,
+        mesh=mesh,
+        fsdp_kwargs=fsdp_kwargs,
+        reshard_after_forward=reshard_after_forward,
+    )
+    _dp_wrap(model, mesh=mesh, reshard_after_forward=reshard_after_forward, **fsdp_kwargs)
+
+
+_D2V2_TEACHER_DROP_KWARGS = ("labels", "num_valid_tokens", "return_hidden")
+
+
+def _d2v2_teacher_targets(
+    batch: dict,
+    fwd_kwargs: dict,
+    teacher_fwd,
+    teacher_fsdp_units: list,
+    num_layers: int,
+) -> torch.Tensor:
+    """data2vec2 targets (N, H) for one micro-batch, aligned with labels.reshape(-1).
+
+    The teacher sees the unmasked sequence (the collator keeps the original
+    token in ``labels`` at every masked position) and returns the output of
+    every layer; each is instance-normed over its own sequence and averaged,
+    in fp32, outside the model. The teacher's FSDP units are resharded right
+    after the forward: the EMA writes the shards, so unsharded copies kept
+    from the forward would go stale.
+    """
+    labels = batch["labels"]
+    t_kwargs = {k: v for k, v in fwd_kwargs.items() if k not in _D2V2_TEACHER_DROP_KWARGS}
+    t_kwargs["input_ids"] = torch.where(labels != -100, labels, batch["input_ids"])
+    with torch.no_grad():
+        t_out = teacher_fwd(**t_kwargs, return_layer_states_k=int(num_layers))
+    for unit in teacher_fsdp_units:
+        unit.reshard()
+    seg, num_seg, valid = d2v2.batch_segments(batch)
+    return d2v2.make_targets(t_out.layer_states, seg, num_seg, valid)
 
 
 def _has_nonfinite_tensors(tensors: list[torch.Tensor]) -> bool:
@@ -2023,12 +2098,21 @@ def _evaluate(
     model, eval_loader, device, distributed, amp_dtype,
     loop_count: int | None = None,
     recycling_bptt: int | None = None,
+    d2v2_aux: Optional[dict] = None,
 ) -> float:
+    """Mean MLM loss over the eval set (batch-size weighted, all-reduced).
+
+    ``d2v2_aux`` (data2vec2 runs): a dict with ``teacher``, ``head``,
+    ``teacher_fsdp_units``, ``num_layers`` and ``loss_scale``. The latent loss
+    on the eval set, weighted the same way, is written back to it as
+    ``d2v2_aux["loss"]``; the return value stays the MLM loss.
+    """
     # Eval intentionally stays eager. The eval loader uses the padded path
     # (no cu_seqlens/max_seqlen), which differs from packed training and can
     # otherwise trigger Dynamo recompiles of helper submodules.
     model.eval()
     total_loss, total_samples = 0.0, 0
+    total_latent = 0.0
 
     for batch in eval_loader:
         batch = _move_batch_to_device(batch, device)
@@ -2042,17 +2126,35 @@ def _evaluate(
             if loop_count is not None:
                 fwd_kwargs["loop_count"] = loop_count
                 fwd_kwargs["recycling_bptt"] = recycling_bptt
+            if d2v2_aux is not None:
+                # Bare (eager) teacher, resharded right after: the EMA writes
+                # its shards and must not find stale unsharded copies.
+                d2v2_targets = _d2v2_teacher_targets(
+                    batch, fwd_kwargs, d2v2_aux["teacher"],
+                    d2v2_aux["teacher_fsdp_units"], d2v2_aux["num_layers"],
+                )
+                fwd_kwargs["return_hidden"] = True
             out = model(**fwd_kwargs)
         loss = out["loss"] if isinstance(out, dict) else out.loss
         bs = batch["input_ids"].size(0)
         total_loss += loss.item() * bs
         total_samples += bs
+        if d2v2_aux is not None:
+            latent = d2v2.latent_loss(
+                d2v2_aux["head"](out.hidden.float()), d2v2_targets,
+                batch["labels"].reshape(-1) != -100, d2v2_aux["loss_scale"],
+            )
+            total_latent += latent.item() * bs
+            del d2v2_targets
 
     if distributed and dist.is_initialized():
-        stats = torch.tensor([total_loss, total_samples], device=device)
+        stats = torch.tensor([total_loss, total_samples, total_latent], device=device)
         dist.all_reduce(stats, op=dist.ReduceOp.SUM)
         total_loss, total_samples = stats[0].item(), int(stats[1].item())
+        total_latent = stats[2].item()
 
+    if d2v2_aux is not None:
+        d2v2_aux["loss"] = total_latent / max(1, total_samples)
     model.train()
     return total_loss / max(1, total_samples)
 
@@ -2177,28 +2279,38 @@ def _save_checkpoint(
     decay_steps: Optional[int] = None,
     world_size: Optional[int] = None,
     num_workers: Optional[int] = None,
+    optim_model=None,
+    d2v2_state_fn: Optional[Callable[[], dict]] = None,
 ) -> None:
+    """``optim_model``: module owning every optimizer param, for the FSDP
+    optimizer state-dict API (default ``model``). ``d2v2_state_fn``: returns
+    the data2vec2 teacher/head state; collective under FSDP, so it is called
+    on every rank before the non-main ranks return."""
     ckpt = Path(output_dir) / _checkpoint_dir_name(global_step, phase)
 
     if distributed and _is_fsdp(distributed_mode):
         _fsdp_opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
         model_sd = get_model_state_dict(model, options=_fsdp_opts)
+        _opt_model = model if optim_model is None else optim_model
         if isinstance(optimizer, MuonAdamWGroup):
             opt_sd = {
-                "muon": get_optimizer_state_dict(model, optimizer.muon, options=_fsdp_opts),
-                "adamw": get_optimizer_state_dict(model, optimizer.adamw, options=_fsdp_opts),
+                "muon": get_optimizer_state_dict(_opt_model, optimizer.muon, options=_fsdp_opts),
+                "adamw": get_optimizer_state_dict(_opt_model, optimizer.adamw, options=_fsdp_opts),
             }
         else:
-            opt_sd = get_optimizer_state_dict(model, optimizer, options=_fsdp_opts)
+            opt_sd = get_optimizer_state_dict(_opt_model, optimizer, options=_fsdp_opts)
     else:
         model_sd = model.state_dict()
         opt_sd = optimizer.state_dict()
+    d2v2_state = d2v2_state_fn() if d2v2_state_fn is not None else None
 
     if not is_main:
         return
 
     create_dirs(str(ckpt))
     torch.save(model_sd, ckpt / "pytorch_model.bin")
+    if d2v2_state is not None:
+        d2v2.save_data2vec2_state(d2v2_state, ckpt)
     torch.save(opt_sd, ckpt / "optimizer.pt")
     torch.save(scheduler.state_dict(), ckpt / "scheduler.pt")
     torch.save(
@@ -2329,6 +2441,7 @@ def _check_checkpoint_keys(model, model_sd: dict, path) -> None:
 def _load_checkpoint(
     model, optimizer, scheduler, checkpoint_dir, device,
     distributed=False, load_scheduler=True, distributed_mode="fsdp",
+    optim_model=None,
 ) -> Tuple[int, int]:
     """Restore model, optimizer, (optionally) scheduler, and RNG states.
 
@@ -2337,7 +2450,10 @@ def _load_checkpoint(
             loaded.  This is used by the continue/decay resume path which
             rebuilds the scheduler from the saved schedule descriptor
             instead of relying on the pickled ``lr_lambda``.
+        optim_model: module owning every optimizer param, for the FSDP
+            optimizer state-dict API (default ``model``).
     """
+    _opt_model = model if optim_model is None else optim_model
     ckp = Path(checkpoint_dir)
     state_path = ckp / "training_state.json"
     training_state = None
@@ -2380,22 +2496,52 @@ def _load_checkpoint(
     # legacy manual sharding for checkpoints saved before this change.
     if distributed and _is_fsdp(distributed_mode) and dist.is_initialized():
         _fsdp_opts = StateDictOptions(full_state_dict=True)
+        _split_opt = isinstance(optimizer, MuonAdamWGroup) and "muon" in opt_sd
+        # data2vec2: the head has a gradient from step 1, so a checkpoint from
+        # a data2vec2 run always holds its optimizer state. A gap means the
+        # checkpoint is from another kind of run.
+        _d2v2_joint = isinstance(_opt_model, d2v2.JointStateModule)
+        if _d2v2_joint:
+            _missing: set[str] = set()
+            for _sub_sd in ((opt_sd["muon"], opt_sd["adamw"]) if _split_opt else (opt_sd,)):
+                _missing |= d2v2.missing_head_optim_state(_sub_sd, _opt_model)
+            # Split Muon/AdamW states each hold only their own params; a head
+            # param is missing only if neither has it.
+            if _split_opt:
+                _missing = {
+                    f for f in _missing
+                    if f not in opt_sd["muon"].get("state", {})
+                    and f not in opt_sd["adamw"].get("state", {})
+                }
+            if _missing:
+                raise RuntimeError(
+                    f"data2vec2=true but {ckp / 'optimizer.pt'} has no state for "
+                    f"{sorted(_missing)}: the checkpoint was not written by a "
+                    "data2vec2 run."
+                )
         try:
-            if isinstance(optimizer, MuonAdamWGroup) and "muon" in opt_sd:
+            if _split_opt:
                 set_optimizer_state_dict(
-                    model, optimizer.muon,
+                    _opt_model, optimizer.muon,
                     optim_state_dict=opt_sd["muon"], options=_fsdp_opts,
                 )
                 set_optimizer_state_dict(
-                    model, optimizer.adamw,
+                    _opt_model, optimizer.adamw,
                     optim_state_dict=opt_sd["adamw"], options=_fsdp_opts,
                 )
             else:
                 set_optimizer_state_dict(
-                    model, optimizer,
+                    _opt_model, optimizer,
                     optim_state_dict=opt_sd, options=_fsdp_opts,
                 )
         except Exception as exc:
+            if _d2v2_joint:
+                # The legacy fallback would attach full (unsharded) state to
+                # the sharded params instead of failing.
+                raise RuntimeError(
+                    f"data2vec2: FSDP optimizer state restore failed ({exc}); refusing "
+                    "the legacy manual-sharding fallback."
+                ) from exc
             logger.warning(
                 "FSDP2-aware optimizer state restore failed (%s). "
                 "Falling back to legacy manual sharding.", exc,
@@ -2871,6 +3017,7 @@ def run_pure_pretraining(
 
     from nanoplm.config.recycling_compatibility import validate_recycling_compatibility
     validate_recycling_compatibility(model.model_config, pretrain_config)
+    d2v2.validate_data2vec2_compat(model.model_config, pretrain_config)
 
     model_max_pos = int(getattr(model.config, "max_position_embeddings", 0))
     if model_max_pos > 0 and manifest.max_seq_len > model_max_pos:
@@ -3133,6 +3280,39 @@ def run_pure_pretraining(
     # modules are created on the target device/rank.
     model.to(device)
 
+    # ---- data2vec2 (optional) ----
+    # Teacher and head are standalone modules, never attributes of the
+    # student, so its state_dict and strict eval loading stay unchanged. The
+    # teacher is a copy of the bare fp32 model taken here, before
+    # fp8/FSDP/compile; the EMA keeps it in fp32.
+    d2v2_enabled = bool(getattr(pretrain_config, "data2vec2", False))
+    d2v2_teacher = None
+    d2v2_head = None
+    d2v2_lambda = 0.0
+    d2v2_num_layers = int(model.config.num_hidden_layers)
+    if d2v2_enabled:
+        d2v2_teacher = d2v2.build_teacher(model)
+        # Own seed: the global RNG stream (masking, dropout) is the same as in
+        # a run without data2vec2.
+        d2v2_head = d2v2.build_head(
+            int(model.config.hidden_size),
+            int(pretrain_config.d2v2_head_layers),
+            seed=int(pretrain_config.seed),
+        ).to(device)
+        d2v2_lambda = d2v2.resolve_lambda(pretrain_config, int(model.config.hidden_size))
+        logger.info(
+            "data2vec2: lambda=%.4g%s, loss_scale=%g, target=mean of all %d layers "
+            "(instance norm), head=%d layers, EMA %.6g -> %.6g over %d updates",
+            d2v2_lambda,
+            " (auto 0.45/(2*hidden_size))" if pretrain_config.d2v2_lambda is None else "",
+            pretrain_config.d2v2_loss_scale,
+            d2v2_num_layers,
+            pretrain_config.d2v2_head_layers,
+            pretrain_config.d2v2_ema_decay_start,
+            pretrain_config.d2v2_ema_decay_end,
+            pretrain_config.d2v2_ema_anneal_steps,
+        )
+
     # ---- FP8 (optional) ----
     if pretrain_config.fp8:
         if device.type != "cuda":
@@ -3234,36 +3414,26 @@ def run_pure_pretraining(
                 )
             fsdp_sublayer = False
         fsdp_reshard_after_forward = bool(getattr(pretrain_config, "fsdp_reshard_after_forward", False))
-                
-        _encoder = base_model.model
-        _recycling_active = int(getattr(_encoder.config, "recycling_loop_count", 1) or 1) > 1
-        # Huginn recycling calls each recurrent layer once per iteration, so
-        # per-layer sharding would re-all-gather it every iteration. Leaving
-        # those layers to the root FSDP group buys one unshard for the whole
-        # forward/backward and a single reduce-scatter for the accumulated
-        # gradients.
-        _recurrent_ids = (
-            {id(l) for l in getattr(_encoder, "recurrent_layers", [])}
-            if _recycling_active
-            else set()
-        )
-        for layer in _encoder.layers:
-            if id(layer) in _recurrent_ids:
-                continue
-            _fully_shard_transformer_layer(
-                layer,
+
+        def _shard_model(m: PureProtModernBertMLM) -> None:
+            _shard_for_training(
+                m,
                 mesh=fsdp_mesh,
                 fsdp_kwargs=fsdp_kwargs,
                 reshard_after_forward=fsdp_reshard_after_forward,
                 sublayer=fsdp_sublayer,
             )
-        _fully_shard_root_groups(
-            base_model,
-            mesh=fsdp_mesh,
-            fsdp_kwargs=fsdp_kwargs,
-            reshard_after_forward=fsdp_reshard_after_forward,
-        )
-        _dp_wrap(base_model, mesh=fsdp_mesh, reshard_after_forward=fsdp_reshard_after_forward, **fsdp_kwargs)
+
+        _shard_model(base_model)
+        if d2v2_teacher is not None:
+            # Same mesh, kwargs and units as the student, so each rank holds
+            # the matching shard and the EMA runs locally.
+            _shard_model(d2v2_teacher)
+            d2v2_teacher.requires_grad_(False)
+            d2v2_teacher.eval()
+            d2v2.check_matching_shards(d2v2_teacher, base_model)
+        if d2v2_head is not None:
+            _dp_wrap(d2v2_head, mesh=fsdp_mesh, reshard_after_forward=fsdp_reshard_after_forward, **fsdp_kwargs)
         # optimizer_dist was set above (full mesh for fsdp and ddp, "shard" sub-mesh for hsdp)
 
     # Keep base_model for checkpointing/eval (eval changes shapes → recompilation).
@@ -3293,6 +3463,9 @@ def run_pure_pretraining(
             global_batch_warmup_steps=global_batch_warmup_steps,
             n_input_shapes=len(max_seqlen_buckets) if max_seqlen_buckets else 1,
         )
+        # The data2vec2 teacher forward (no_grad, eval) is a second variant of
+        # every layer frame.
+        * (2 if d2v2_enabled else 1)
     )
     # Must precede every torch.compile call below.
     _maybe_allow_side_effects_under_checkpoint(model.model_config)
@@ -3359,6 +3532,28 @@ def run_pure_pretraining(
     if distributed and distributed_mode == "ddp" and _ddp_legacy():
         optimizer_dist = dist.group.WORLD
 
+    # data2vec2 teacher: compiled like the student (no DDP wrapper, it has no
+    # gradients). Its FSDP units are resharded after every forward: the EMA
+    # writes the shards, so unsharded copies kept from the last forward
+    # (reshard_after_forward=False, or the root) would go stale.
+    d2v2_teacher_fwd = None
+    d2v2_teacher_fsdp_units: list = []
+    d2v2_fsdp = bool(distributed and _is_fsdp(distributed_mode))
+    if d2v2_teacher is not None:
+        d2v2_teacher_fwd = (
+            torch.compile(d2v2_teacher, dynamic=compile_dynamic)
+            if compile_mode is None
+            else torch.compile(d2v2_teacher, dynamic=compile_dynamic, mode=compile_mode)
+        )
+        d2v2_teacher_fsdp_units = [m for m in d2v2_teacher.modules() if isinstance(m, FSDPModule)]
+    # The FSDP optimizer state-dict APIs need one module owning every
+    # optimizer param; student FQNs stay as they are.
+    d2v2_optim_module = (
+        d2v2.JointStateModule(orig_model, d2v2_head)
+        if d2v2_head is not None and d2v2_fsdp
+        else None
+    )
+
     # ---- DataLoaders ----
     # Eval masking is deliberately NOT the training masking. See
     # eval_masking_kwargs_from_config: scoring an arm on the task it was
@@ -3395,7 +3590,13 @@ def run_pure_pretraining(
         eval_loader = DataLoader(val_ds, sampler=eval_sampler, batch_size=pretrain_config.micro_batch_seqs, collate_fn=eval_collator, drop_last=False, **dl_kwargs)
 
     # ---- Optimizer / Scheduler ----
-    optimizer = _create_optimizer(orig_model, pretrain_config, distributed_mesh=optimizer_dist)
+    optimizer = _create_optimizer(
+        orig_model
+        if d2v2_head is None
+        else d2v2.OptimizerParamView(orig_model, d2v2_head),
+        pretrain_config,
+        distributed_mesh=optimizer_dist,
+    )
     if is_main and resume_config and resume_config.is_resume:
         _warn_on_orthogonalizer_change(
             resume_config.checkpoint_dir, getattr(optimizer, "muon_orthogonalizer", None),
@@ -3555,16 +3756,35 @@ def run_pure_pretraining(
     # pretrain_config still says lr_schedule="warmup_stable", which would make
     # the terminal save write "stable-end". Force "final" for decay resumes.
     resume_force_final = False
+    # EMA updates applied so far; persisted in data2vec2_state.pt, so neither
+    # resume mode (decay resets global_step) restarts the EMA anneal.
+    d2v2_ema_updates = 0
+    d2v2_last_decay = float("nan")
     if resume_config and resume_config.is_resume:
         _resume_mode = (resume_config.mode or "continue").lower()
         logger.info(
             f"Resuming from checkpoint: {resume_config.checkpoint_dir} "
             f"(mode={_resume_mode})"
         )
+        if d2v2_head is None and (
+            Path(resume_config.checkpoint_dir) / d2v2.DATA2VEC2_STATE_FILE
+        ).exists():
+            raise ValueError(
+                f"Checkpoint {resume_config.checkpoint_dir} is from a data2vec2 run "
+                f"(it holds {d2v2.DATA2VEC2_STATE_FILE}); resume it with "
+                "data2vec2: true, or start a fresh run instead of resuming."
+            )
         start_step, start_epoch = _load_checkpoint(
             orig_model, optimizer, scheduler, resume_config.checkpoint_dir,
             device, distributed, load_scheduler=False, distributed_mode=distributed_mode,
+            optim_model=d2v2_optim_module,
         )
+        if d2v2_head is not None:
+            d2v2_ema_updates = d2v2.load_data2vec2_state(
+                resume_config.checkpoint_dir, d2v2_teacher, d2v2_head,
+                fsdp=d2v2_fsdp, device=device,
+            )
+            logger.info(f"data2vec2: restored teacher and head ({d2v2_ema_updates} EMA updates)")
         if device.type == "cuda":
             # _load_checkpoint put the full (unsharded) model and optimizer state
             # dicts on the GPU. Hand their cached blocks back to the driver so
@@ -3740,6 +3960,8 @@ def run_pure_pretraining(
                 resume_sub_batch_step, resume_batch_split_divisor,
             )
 
+    d2v2_extra_flops_per_token = 0.0
+
     # ---- W&B ----
     wandb_enabled = False
     wandb_run_id = ""
@@ -3809,6 +4031,11 @@ def run_pure_pretraining(
         if getattr(_cfg, "use_loopie", False)
         else max(1, int(getattr(_cfg, "recycling_loop_count", 1)))
     )
+    if d2v2_enabled:
+        # Teacher: one forward of the stack (no MLM head). Head: fwd + bwd.
+        d2v2_extra_flops_per_token = float(_flops_components[0]) + d2v2.head_flops_per_token(
+            int(_cfg.hidden_size), int(pretrain_config.d2v2_head_layers),
+        )
     _peak_tflops = float(getattr(pretrain_config, "peak_tflops", None) or H100_PEAK_TFLOPS)
     _peak_flops = _peak_tflops * 1e12
     logger.info(f"MFU estimation: {_flops_per_token:,} training FLOPs/token, device peak = {_peak_tflops} TFLOPS")
@@ -3885,6 +4112,11 @@ def run_pure_pretraining(
     else:
         _prores_model = None
 
+    # data2vec2: the teacher takes the RePO flag / ProRes alphas just set for
+    # start_step.
+    if d2v2_teacher is not None:
+        d2v2.sync_teacher_state(d2v2_teacher, orig_model)
+
     # ---- Training loop ----
     model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -3929,6 +4161,10 @@ def run_pure_pretraining(
     # Piggybacks on bias correction: no stats when moe_use_bias_correction=False.
     _moe_lb_stats: Optional[torch.Tensor] = None
     window_loss = torch.zeros((), device=device)
+    # data2vec2 log window: sums over the micro-steps of the window.
+    d2v2_window_latent = torch.zeros((), device=device)
+    d2v2_window_target_std = torch.zeros((), device=device)
+    d2v2_window_count = 0
     window_steps = 0
     # Set by the (sync-free) per-micro-step finite poll; consumed once
     # per accumulation window, at the boundary.
@@ -3970,6 +4206,10 @@ def run_pure_pretraining(
         if param_finite_check is None or not param_finite_check.poll():
             return
         bad_param = _first_nonfinite_param(orig_model)
+        if bad_param is None and d2v2_head is not None:
+            bad_param = _first_nonfinite_param(d2v2_head)
+            if bad_param is not None:
+                bad_param = (d2v2.HEAD_PREFIX + bad_param[0], bad_param[1])
         bad_name = bad_param[0] if bad_param is not None else "<unknown>"
         rank = dist.get_rank() if distributed and dist.is_initialized() else 0
         raise RuntimeError(
@@ -4069,6 +4309,11 @@ def run_pure_pretraining(
         batch_split_divisor=resume_batch_split_divisor,
     )
 
+    def _d2v2_state() -> dict:
+        return d2v2.data2vec2_state_dict(
+            d2v2_teacher, d2v2_head, ema_updates=d2v2_ema_updates, fsdp=d2v2_fsdp,
+        )
+
     # Single entry point for every checkpoint write. The common kwargs are
     # captured by reference (resolved at call time); per-call-site differences
     # (phase, and the resume data-position fields) are passed via **over.
@@ -4085,6 +4330,8 @@ def run_pure_pretraining(
             stable_steps=horizon.stable_steps, decay_steps=horizon.decay_steps,
             world_size=effective_world_size, num_workers=num_workers,
             phase=phase,
+            optim_model=d2v2_optim_module,
+            d2v2_state_fn=_d2v2_state if d2v2_head is not None else None,
             **over,
         )
         run_progress.last_checkpoint = _checkpoint_dir_name(global_step, phase)
@@ -4261,6 +4508,9 @@ def run_pure_pretraining(
                         # fsdp_reshard_after_forward opts out: that run chose
                         # to never hold the full unsharded model at once.
                         model.set_reshard_after_backward(sync or fsdp_reshard_after_forward)
+                        if d2v2_head is not None:
+                            d2v2_head.set_requires_gradient_sync(sync)
+                            d2v2_head.set_reshard_after_backward(sync or fsdp_reshard_after_forward)
 
                     if "num_valid_tokens" in batch:
                         microstep_tokens = batch["num_valid_tokens"]
@@ -4298,6 +4548,8 @@ def run_pure_pretraining(
                     _fpt = _recycling_flops_per_token(_flops_components, _loop_for_flops, bptt=_bptt)
                     _mt64 = microstep_tokens.double() if torch.is_tensor(microstep_tokens) else float(microstep_tokens)
                     window_flops += _fpt * _mt64
+                    if d2v2_enabled:
+                        window_flops += d2v2_extra_flops_per_token * _mt64
 
                     sync_ctx = _ddp_sync_context(model, distributed_mode=distributed_mode, sync=sync)
                     amp_ctx = torch.autocast(device_type=device.type, dtype=amp_dtype) if amp_dtype else nullcontext()
@@ -4328,9 +4580,31 @@ def run_pure_pretraining(
                                     _cfg, sampled_r,
                                     pretrain_config.recycling_bptt, device,
                                 ))
+                            d2v2_latent = None
+                            if d2v2_enabled:
+                                # Teacher first: its layer states are freed
+                                # (made into targets) before the student forward.
+                                d2v2_targets = _d2v2_teacher_targets(
+                                    batch, fwd_kwargs, d2v2_teacher_fwd,
+                                    d2v2_teacher_fsdp_units, d2v2_num_layers,
+                                )
+                                fwd_kwargs["return_hidden"] = True
                             out = model(**fwd_kwargs)
+                            if d2v2_enabled:
+                                d2v2_mask = batch["labels"].reshape(-1) != -100
+                                d2v2_latent = d2v2.latent_loss(
+                                    d2v2_head(out.hidden), d2v2_targets, d2v2_mask,
+                                    pretrain_config.d2v2_loss_scale,
+                                )
+                                d2v2_window_latent += d2v2_latent.detach()
+                                d2v2_window_target_std += d2v2.target_std(d2v2_targets, d2v2_mask)
+                                d2v2_window_count += 1
+                                del d2v2_targets
 
                         loss = out["loss"] if isinstance(out, dict) else out.loss
+                        mlm_loss = loss
+                        if d2v2_latent is not None:
+                            loss = loss + d2v2_lambda * d2v2_latent
                         if loss_finite_check is not None:
                             # Verdict is read back only after backward() below has
                             # been queued, so this never drains the GPU stream.
@@ -4382,7 +4656,10 @@ def run_pure_pretraining(
                         # batch -> skip and recover. From CORRUPTED weights it can
                         # never recover (every forward is non-finite), so abort
                         # instead of spinning forever. Decide globally.
-                        _nf = _nonfinite_check_tensor(list(orig_model.parameters()))
+                        _nf = _nonfinite_check_tensor(
+                            list(orig_model.parameters())
+                            + ([] if d2v2_head is None else list(d2v2_head.parameters()))
+                        )
                         weights_corrupt = bool(_nf.item()) if _nf is not None else False
                         if distributed and dist.is_initialized():
                             _cf = torch.tensor(
@@ -4395,6 +4672,10 @@ def run_pure_pretraining(
                             or consecutive_nonfinite_skips >= _MAX_CONSECUTIVE_NONFINITE_SKIPS
                         ):
                             bad = _first_nonfinite_param(orig_model)
+                            if bad is None and d2v2_head is not None:
+                                bad = _first_nonfinite_param(d2v2_head)
+                                if bad is not None:
+                                    bad = (d2v2.HEAD_PREFIX + bad[0], bad[1])
                             bad_name = bad[0] if bad is not None else "<none on this rank>"
                             reason = (
                                 "model weights are non-finite (a prior optimizer step "
@@ -4415,9 +4696,18 @@ def run_pure_pretraining(
                         if _moe_layers:
                             _moe_count_accum.zero_()
                         accum_micro_count = 0
+                        # The skipped window's (possibly NaN) latent must not
+                        # reach the logged d2v2/loss.
+                        d2v2_window_latent.zero_()
+                        d2v2_window_target_std.zero_()
+                        d2v2_window_count = 0
                         continue
 
-                    accum_loss = accum_loss + loss.detach()
+                    # The logged train loss stays MLM-only.
+                    accum_loss = accum_loss + (
+                        loss.detach() if d2v2_latent is None
+                        else mlm_loss.detach() / effective_grad_accum
+                    )
 
                     # Accumulate MoE expert counts for routing bias update.
                     if _moe_layers:
@@ -4436,8 +4726,15 @@ def run_pure_pretraining(
                             scaler.unscale_(optimizer)
                     if debug_tracker is not None and debug_tracker.should_flush(upcoming_step):
                         debug_tracker.record_step_boundary()
+                    if d2v2_head is not None and distributed and not d2v2_fsdp:
+                        # Legacy torch DDP wraps only the student.
+                        for _p in d2v2_head.parameters():
+                            if _p.grad is not None:
+                                dist.all_reduce(_p.grad, op=dist.ReduceOp.AVG)
                     grad_norm = torch.nn.utils.clip_grad_norm_(
-                        orig_model.parameters(),
+                        orig_model.parameters()
+                        if d2v2_head is None
+                        else [*orig_model.parameters(), *d2v2_head.parameters()],
                         max_norm=max_grad_norm,
                         error_if_nonfinite=False,
                     )
@@ -4490,7 +4787,10 @@ def run_pure_pretraining(
                         # long completed), then enqueue this step's check — replaces
                         # a per-step `.item()` that drained the whole GPU stream.
                         _raise_on_nonfinite_params(f"at optimizer step {upcoming_step}")
-                        nonfinite_t = _nonfinite_check_tensor([param for param in orig_model.parameters()])
+                        nonfinite_t = _nonfinite_check_tensor(
+                            [param for param in orig_model.parameters()]
+                            + ([] if d2v2_head is None else list(d2v2_head.parameters()))
+                        )
                         if nonfinite_t is not None:
                             param_finite_check.submit(nonfinite_t)
                     # Snapshot before scheduler.step(): dion's lr is a tensor it fills in place.
@@ -4499,6 +4799,19 @@ def run_pure_pretraining(
                     if not step_skipped:
                         scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
+
+                    # data2vec2 EMA: right after optimizer.step(), where the
+                    # student is resharded (synced backward) and no eval
+                    # forward has run since. A skipped step moves nothing.
+                    if d2v2_teacher is not None and not step_skipped:
+                        d2v2_last_decay = d2v2.ema_decay(
+                            d2v2_ema_updates,
+                            pretrain_config.d2v2_ema_decay_start,
+                            pretrain_config.d2v2_ema_decay_end,
+                            pretrain_config.d2v2_ema_anneal_steps,
+                        )
+                        d2v2.ema_update(d2v2_teacher, orig_model, d2v2_last_decay)
+                        d2v2_ema_updates += 1
 
                     # MoE routing bias correction: update after each optimizer step.
                     if _moe_layers:
@@ -4545,6 +4858,11 @@ def run_pure_pretraining(
                         _repo_model.repo_active = True
                         if is_main:
                             logger.info(f"[step {global_step}] RePO activated (repo warmup complete)")
+
+                    # data2vec2: the teacher takes the buffers / RePO flag just
+                    # set on the student for the next step.
+                    if d2v2_teacher is not None:
+                        d2v2.sync_teacher_state(d2v2_teacher, orig_model)
 
                     prev_warmup_state = (
                         effective_grad_accum,
@@ -4678,6 +4996,21 @@ def run_pure_pretraining(
                                     f"moe_maxf={moe_payload.get('moe/max_expert_frac', float('nan')):.3f} "
                                     f"moe_dead={moe_payload.get('moe/dead_experts', 0):.0f} "
                                 )
+                        d2v2_payload: dict = {}
+                        d2v2_str = ""
+                        if d2v2_enabled:
+                            d2v2_payload["d2v2/lambda"] = d2v2_lambda
+                            # Decay of the last EMA update applied.
+                            d2v2_payload["d2v2/ema_decay"] = d2v2_last_decay
+                            if d2v2_window_count > 0:
+                                # Unweighted latent loss (data2vec 2.0 scale).
+                                d2v2_payload["d2v2/loss"] = float(d2v2_window_latent) / d2v2_window_count
+                                d2v2_payload["d2v2/target_std"] = float(d2v2_window_target_std) / d2v2_window_count
+                                d2v2_str = (
+                                    f"d2v2={d2v2_payload['d2v2/loss']:.4g} "
+                                    f"tau={d2v2_last_decay:.6g} "
+                                    f"tstd={d2v2_payload['d2v2/target_std']:.3f} "
+                                )
                         wall_elapsed = time.perf_counter() - _run_t0
                         epoch_progress = epoch + (
                             micro_step + ((sub_batch_idx + 1) / max(1, total_sub_batches))
@@ -4689,7 +5022,7 @@ def run_pure_pretraining(
                             f"real_tok/step={step_tok:,.0f} "
                             f"dt={avg_step_ms:.2f}ms eta={eta_hours:.2f}h "
                             f"wall={wall_elapsed:.1f}s waste={waste:.1f}% "
-                            f"h100_mfu={mfu:.2%} {moe_str}{vram_log}"
+                            f"h100_mfu={mfu:.2%} {moe_str}{d2v2_str}{vram_log}"
                             + (f" nonfinite_skips=loss:{nonfinite_loss_skips},grad:{nonfinite_grad_skips}"
                                if moe_nan_guard_active else "")
                         )
@@ -4713,6 +5046,8 @@ def run_pure_pretraining(
                             payload["train/muon_lr"] = muon_lr
                         if moe_payload:
                             payload.update(moe_payload)
+                        if d2v2_payload:
+                            payload.update(d2v2_payload)
                         if wandb_enabled and wandb.run is not None:
                             try:
                                 if recycling_scheduler is not None and sampled_r is not None:
@@ -4742,6 +5077,9 @@ def run_pure_pretraining(
                     if should_log:
                         window_loss.zero_()
                         window_steps = 0
+                        d2v2_window_latent.zero_()
+                        d2v2_window_target_std.zero_()
+                        d2v2_window_count = 0
 
                     # ---- Phase-boundary detection (role-named checkpoints) ----
                     # Terminal role per schedule (spec §6):
@@ -4859,11 +5197,23 @@ def run_pure_pretraining(
                                 device, distributed, amp_dtype, pretrain_config.recycling_bptt,
                                 global_step, is_main, wandb_enabled)
                             eval_loop_counts = []
+                        # data2vec2 latent metric: non-mixture runs only (Stage 0
+                        # rejects looping, so r_value is None here).
+                        d2v2_eval_aux = (
+                            dict(
+                                teacher=d2v2_teacher, head=d2v2_head,
+                                teacher_fsdp_units=d2v2_teacher_fsdp_units,
+                                num_layers=d2v2_num_layers,
+                                loss_scale=pretrain_config.d2v2_loss_scale,
+                            )
+                            if d2v2_enabled and not mixture else None
+                        )
                         for r_value in eval_loop_counts:
                             eval_loss = _evaluate(
                                 orig_model, eval_loader, device, distributed, amp_dtype,
                                 loop_count=r_value,
                                 recycling_bptt=pretrain_config.recycling_bptt if r_value is not None else None,
+                                d2v2_aux=d2v2_eval_aux if r_value is None else None,
                             )
                             if r_value is not None:
                                 losses_by_r[r_value] = eval_loss
@@ -4885,9 +5235,15 @@ def run_pure_pretraining(
                                         logger.warning(f"W&B log failed; disabling. Error: {exc}")
                             else:
                                 logger.info(f"[step {global_step}] eval_loss={eval_loss:.4f}")
+                                _eval_payload = {"train/global_step": global_step, "eval/loss": eval_loss}
+                                if d2v2_eval_aux is not None and "loss" in d2v2_eval_aux:
+                                    logger.info(
+                                        f"[step {global_step}] eval_d2v2_loss={d2v2_eval_aux['loss']:.4g}"
+                                    )
+                                    _eval_payload["eval/d2v2_loss"] = d2v2_eval_aux["loss"]
                                 if wandb_enabled and wandb.run is not None:
                                     try:
-                                        wandb.log({"train/global_step": global_step, "eval/loss": eval_loss})
+                                        wandb.log(_eval_payload)
                                     except Exception as exc:
                                         wandb_enabled = False
                                         logger.warning(f"W&B log failed; disabling. Error: {exc}")
@@ -4991,6 +5347,8 @@ def run_pure_pretraining(
                 )
             if distributed and _is_fsdp(distributed_mode):
                 _drop_fsdp_unsynced_grads(orig_model)
+                if d2v2_head is not None:
+                    _drop_fsdp_unsynced_grads(d2v2_head)
             optimizer.zero_grad(set_to_none=True)
             accum_loss.zero_()
             if _moe_layers:
@@ -5002,6 +5360,9 @@ def run_pure_pretraining(
             window_flops.zero_()
             window_loss.zero_()
             window_steps = 0
+            d2v2_window_latent.zero_()
+            d2v2_window_target_std.zero_()
+            d2v2_window_count = 0
 
             if (resume_data_step > 0 or resume_sub_batch_step > 0) and epoch == resume_epoch:
                 resume_data_step = 0
