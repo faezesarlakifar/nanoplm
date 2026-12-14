@@ -30,6 +30,7 @@ def test_defaults_off():
     assert cfg.d2v2_ema_anneal_steps == 100000
     assert cfg.d2v2_head_layers == 2
     assert cfg.d2v2_start_step == 0
+    assert cfg.d2v2_target == "residual"
 
 
 def test_off_leaves_other_fields_unchanged():
@@ -129,6 +130,24 @@ def test_start_step_yaml_string_is_coerced():
 def test_start_step_accepts_non_negative(value):
     # Past the run's total steps is allowed; the pipeline only warns.
     assert PretrainingConfig(dataset_dir="/tmp", d2v2_start_step=value).d2v2_start_step == value
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("residual", "residual"), ("ffn", "ffn"), (" FFN ", "ffn"), ("Residual", "residual"),
+])
+def test_target_accepts_residual_and_ffn(value, expected):
+    assert PretrainingConfig(dataset_dir="/tmp", d2v2_target=value).d2v2_target == expected
+
+
+@pytest.mark.parametrize("value", ["", "mlp", "attn", "block", None, 1])
+def test_target_rejects_other_values(value):
+    with pytest.raises(ValueError, match="d2v2_target"):
+        PretrainingConfig(dataset_dir="/tmp", d2v2_target=value)
+
+
+def test_target_from_yaml():
+    cfg = _load_pretrain_config({**_RAW, "data2vec2": True, "d2v2_target": "ffn"})
+    assert cfg.d2v2_target == "ffn"
 
 
 def test_rejects_fp8():

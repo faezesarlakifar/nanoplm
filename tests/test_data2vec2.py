@@ -171,6 +171,144 @@ def test_layer_states_reject_looping(tokenizer, over, exc):
         model(**batch, return_layer_states_k=1)
 
 
+# d2v2_target="ffn": per-layer MLP outputs before the residual add.
+
+
+def _ffn_states(model, ids, attn, k, **kw):
+    """Teacher-path states for ``kind="ffn"`` and the MLP outputs captured
+    independently by forward hooks on each layer's ``mlp``."""
+    outs = []
+    hooks = [
+        layer.mlp.register_forward_hook(lambda m, i, o: outs.append(o))
+        for layer in model.model.layers
+        if layer.mlp is not None
+    ]
+    try:
+        t = model(input_ids=ids, attention_mask=attn, return_layer_states_k=k,
+                  return_layer_states_kind="ffn", **kw)
+    finally:
+        for h in hooks:
+            h.remove()
+    return t, outs
+
+
+@pytest.mark.parametrize("k", [1, 3])
+def test_ffn_layer_states_are_the_last_k_mlp_outputs(tokenizer, k):
+    # ProRes on: alpha != 1 would show if the state were the scaled branch.
+    model = _model(tokenizer, no_mlp_on_first_layer=False, use_prores=True, prores_T=4).eval()
+    model.model._prores_alphas.fill_(0.5)
+    batch, ids = _batch(tokenizer)
+    with torch.no_grad():
+        t, outs = _ffn_states(model, ids, batch["attention_mask"], k)
+        ref = model(input_ids=ids, attention_mask=batch["attention_mask"],
+                    return_layer_states_k=k)
+    assert t.loss is None and t.logits is None
+    assert len(outs) == 3 and len(t.layer_states) == k
+    for got, mlp_out in zip(t.layer_states, outs[-k:]):
+        assert got.shape == (batch["labels"].numel(), 32)
+        assert torch.equal(got, mlp_out.reshape(-1, mlp_out.shape[-1]))
+    # Same forward: only the captured tensors differ, not the final hidden.
+    assert torch.equal(t.hidden, ref.hidden)
+    assert not torch.equal(t.layer_states[-1], ref.layer_states[-1])
+
+
+def test_residual_kind_is_the_default(tokenizer):
+    model = _model(tokenizer).eval()
+    batch, ids = _batch(tokenizer)
+    kw = dict(input_ids=ids, attention_mask=batch["attention_mask"], return_layer_states_k=3)
+    with torch.no_grad():
+        a = model(**kw)
+        b = model(**kw, return_layer_states_kind="residual")
+    assert torch.equal(a.hidden, b.hidden)
+    for x, y in zip(a.layer_states, b.layer_states):
+        assert torch.equal(x, y)
+
+
+def test_ffn_states_under_mlp_activation_checkpointing(tokenizer):
+    """The checkpointed MLP branch (attn+mlp, training) still returns mlp_out."""
+    model = _model(tokenizer, no_mlp_on_first_layer=False, activation_checkpointing=True,
+                   activation_checkpointing_mode="attn+mlp").train()
+    batch, ids = _batch(tokenizer)
+    t, outs = _ffn_states(model, ids, batch["attention_mask"], 3)
+    for got, mlp_out in zip(t.layer_states, outs):
+        assert torch.equal(got, mlp_out.reshape(-1, mlp_out.shape[-1]))
+
+
+def test_ffn_states_reject_layer_activation_checkpointing_in_training(tokenizer):
+    model = _model(tokenizer, no_mlp_on_first_layer=False, activation_checkpointing=True,
+                   activation_checkpointing_mode="layer").train()
+    batch, ids = _batch(tokenizer)
+    with pytest.raises(NotImplementedError, match="activation checkpointing"):
+        _ffn_states(model, ids, batch["attention_mask"], 3)
+    # Eval (the teacher) does not checkpoint, so it works.
+    model.eval()
+    with torch.no_grad():
+        t, outs = _ffn_states(model, ids, batch["attention_mask"], 3)
+    assert torch.equal(t.layer_states[0], outs[0].reshape(-1, outs[0].shape[-1]))
+
+
+def test_ffn_states_need_an_mlp_in_each_returned_layer(tokenizer):
+    model = _model(tokenizer, no_mlp_on_first_layer=True).eval()
+    batch, ids = _batch(tokenizer)
+    with torch.no_grad():
+        t, outs = _ffn_states(model, ids, batch["attention_mask"], 2)  # layers 1, 2
+        assert len(outs) == 2
+        for got, mlp_out in zip(t.layer_states, outs):
+            assert torch.equal(got, mlp_out.reshape(-1, mlp_out.shape[-1]))
+        with pytest.raises(ValueError, match="layer 0 has none"):
+            _ffn_states(model, ids, batch["attention_mask"], 3)
+
+
+def test_unknown_layer_states_kind_raises(tokenizer):
+    model = _model(tokenizer)
+    batch, _ = _batch(tokenizer)
+    with pytest.raises(ValueError, match="return_layer_states_kind"):
+        model(**batch, return_layer_states_k=1, return_layer_states_kind="attn")
+
+
+@pytest.mark.parametrize(
+    "over, exc",
+    [
+        (dict(use_loopie=True, loopie_loop_count=2), ValueError),
+        (
+            dict(
+                use_huginn_looping=True,
+                recycling_loop_count=2,
+                recycling_num_prelude_layers=1,
+                recycling_num_coda_layers=1,
+            ),
+            NotImplementedError,
+        ),
+    ],
+)
+def test_ffn_states_reject_looping(tokenizer, over, exc):
+    model = _model(tokenizer, no_mlp_on_first_layer=False, **over)
+    batch, _ = _batch(tokenizer)
+    with pytest.raises(exc):
+        model(**batch, return_layer_states_k=1, return_layer_states_kind="ffn")
+
+
+@pytest.mark.skipif(not torch._dynamo.is_dynamo_supported(), reason="needs Dynamo")
+def test_ffn_states_survive_torch_compile(tokenizer):
+    """The capture is the traced return value, so a compiled teacher returns
+    the same MLP outputs as eager (no side-channel lost under Dynamo)."""
+    torch._dynamo.reset()
+    model = _model(tokenizer, no_mlp_on_first_layer=False).eval()
+    batch, ids = _batch(tokenizer)
+    kw = dict(input_ids=ids, attention_mask=batch["attention_mask"], return_layer_states_k=3)
+    compiled = torch.compile(model, backend="eager")
+    with torch.no_grad():
+        ref = model(**kw, return_layer_states_kind="ffn")
+        got = compiled(**kw, return_layer_states_kind="ffn")
+        got_res = compiled(**kw)
+        ref_res = model(**kw)
+    for g, r in zip(got.layer_states, ref.layer_states):
+        assert torch.allclose(g, r, atol=1e-6, rtol=1e-5)
+    for g, r in zip(got_res.layer_states, ref_res.layer_states):
+        assert torch.allclose(g, r, atol=1e-6, rtol=1e-5)
+    torch._dynamo.reset()
+
+
 # ---------------------------------------------------------------------------
 # Commit 3: data2vec2.py
 # ---------------------------------------------------------------------------
@@ -1122,7 +1260,8 @@ def test_evaluate_reshards_the_fsdp_head_after_the_latent_metric(monkeypatch, to
     _fake_fsdp_head(monkeypatch, head, unshard_on_forward=True)
     sharded = [p for p in head.parameters()]
     teacher = d2v2.build_teacher(_model(tokenizer, seed=1))
-    aux = dict(teacher=teacher, head=head, teacher_fsdp_units=[], num_layers=3, loss_scale=1.0)
+    aux = dict(teacher=teacher, head=head, teacher_fsdp_units=[], num_layers=3,
+               target_kind="residual", loss_scale=1.0)
     batches = [_batch(tokenizer, seed=s)[0] for s in range(2)]
     pp._evaluate(model, batches, torch.device("cpu"), False, None, d2v2_aux=aux)
     assert math.isfinite(aux["loss"])
@@ -1180,6 +1319,11 @@ def _fsdp_worker(rank, world, port, out_dir):
                    labels=batch["labels"])
         targets = pp._d2v2_teacher_targets(batch, fwd, teacher, units, 3)
         assert targets.shape == (batch["labels"].numel(), 32)
+        # FFN targets through the sharded teacher (layer outputs are tuples).
+        ffn_targets = pp._d2v2_teacher_targets(batch, fwd, teacher, units, 3, "ffn")
+        assert ffn_targets.shape == targets.shape
+        assert torch.isfinite(ffn_targets).all()
+        assert not torch.equal(ffn_targets, targets)
         d2v2.ema_update(teacher, student, 0.9)
         for n, tp in teacher.named_parameters():
             ref = full_t[n].lerp(full_s[n], 0.1)
@@ -1223,7 +1367,7 @@ def _fsdp_worker(rank, world, port, out_dir):
 
         train_step()
         aux = dict(teacher=teacher, head=fhead, teacher_fsdp_units=units,
-                   num_layers=3, loss_scale=1.0)
+                   num_layers=3, target_kind="residual", loss_scale=1.0)
         pp._evaluate(student, [batch], torch.device("cuda", rank), True, None, d2v2_aux=aux)
         save(1)
         # The _save_checkpoint guard alone: a head forward with no reshard.
@@ -1254,3 +1398,76 @@ def test_fsdp_teacher_shards_match_student_local_ema_and_resume(tmp_path):
         port = s.getsockname()[1]
     mp.spawn(_fsdp_worker, args=(2, port, str(tmp_path)), nprocs=2, join=True)
     assert (tmp_path / "ok").exists()
+
+
+# ---------------------------------------------------------------------------
+# d2v2_target: FFN-output targets (data2vec 2.0)
+# ---------------------------------------------------------------------------
+
+
+def test_compat_rejects_ffn_target_without_first_layer_mlp():
+    from types import SimpleNamespace
+
+    with pytest.raises(ValueError, match="no_mlp_on_first_layer"):
+        d2v2.validate_data2vec2_compat(
+            SimpleNamespace(no_mlp_on_first_layer=True),
+            _pcfg(data2vec2=True, d2v2_target="ffn"),
+        )
+    d2v2.validate_data2vec2_compat(
+        SimpleNamespace(no_mlp_on_first_layer=False), _pcfg(data2vec2=True, d2v2_target="ffn")
+    )
+    # Residual targets never need the MLP.
+    d2v2.validate_data2vec2_compat(
+        SimpleNamespace(no_mlp_on_first_layer=True), _pcfg(data2vec2=True)
+    )
+
+
+def test_teacher_targets_ffn_average_the_mlp_outputs(tokenizer):
+    import nanoplm.pretraining.pure_pipeline as pp
+
+    teacher = d2v2.build_teacher(_model(tokenizer, seed=1, no_mlp_on_first_layer=False))
+    batch, ids = _batch(tokenizer)
+    fwd = dict(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"],
+               labels=batch["labels"])
+    seg, num_seg, valid = d2v2.batch_segments(batch)
+    t_ids = torch.where(batch["labels"] != -100, batch["labels"], batch["input_ids"])
+    with torch.no_grad():
+        _, outs = _ffn_states(teacher, t_ids, batch["attention_mask"], 3)
+        res = teacher(input_ids=t_ids, attention_mask=batch["attention_mask"],
+                      return_layer_states_k=3)
+    ref_ffn = d2v2.make_targets([o.reshape(-1, o.shape[-1]) for o in outs], seg, num_seg, valid)
+    ref_res = d2v2.make_targets(res.layer_states, seg, num_seg, valid)
+
+    got_ffn = pp._d2v2_teacher_targets(batch, fwd, teacher, [], 3, "ffn")
+    got_res = pp._d2v2_teacher_targets(batch, fwd, teacher, [], 3)
+    assert torch.equal(got_ffn, ref_ffn)
+    assert torch.equal(got_res, ref_res)
+    assert torch.equal(pp._d2v2_teacher_targets(batch, fwd, teacher, [], 3, "residual"), got_res)
+
+
+def test_e2e_ffn_target_reaches_every_teacher_forward(monkeypatch, tokenizer, dataset, tmp_path):
+    """Train steps and the eval latent metric both ask the teacher for FFN
+    outputs; the default run asks for residual ones."""
+    import nanoplm.pretraining.pure_pipeline as pp
+
+    real = pp._d2v2_teacher_targets
+
+    def _run_kinds(**over):
+        kinds = []
+
+        def _targets(batch, fwd_kwargs, teacher_fwd, units, num_layers, *a, **k):
+            kinds.append((a[0] if a else k.get("target_kind", "residual"),
+                          teacher_fwd.training))
+            return real(batch, fwd_kwargs, teacher_fwd, units, num_layers, *a, **k)
+
+        monkeypatch.setattr(pp, "_d2v2_teacher_targets", _targets)
+        _run(monkeypatch, tokenizer, dataset, tmp_path / str(len(over)), 2, eval_steps=1,
+             model_over=dict(no_mlp_on_first_layer=False), **_ON, **over)
+        return kinds
+
+    ffn = _run_kinds(d2v2_target="ffn")
+    # One micro-batch per step: more than 2 calls means eval ran the teacher too.
+    assert len(ffn) > 2 and {k for k, _ in ffn} == {"ffn"}
+    assert not any(training for _, training in ffn)
+    res = _run_kinds()
+    assert res and {k for k, _ in res} == {"residual"}

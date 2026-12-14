@@ -943,13 +943,15 @@ def _d2v2_teacher_targets(
     teacher_fwd,
     teacher_fsdp_units: list,
     num_layers: int,
+    target_kind: str = "residual",
 ) -> torch.Tensor:
     """data2vec2 targets (N, H) for one micro-batch, aligned with labels.reshape(-1).
 
     The teacher sees the unmasked sequence (the collator keeps the original
-    token in ``labels`` at every masked position) and returns the output of
-    every layer; each is instance-normed over its own sequence and averaged,
-    in fp32, outside the model. The teacher's FSDP units are resharded right
+    token in ``labels`` at every masked position) and returns, for every
+    layer, its block output (``target_kind`` "residual") or its FFN output
+    before the residual add ("ffn"; see d2v2_target); each is instance-normed
+    over its own sequence and averaged, in fp32, outside the model. The teacher's FSDP units are resharded right
     after the forward: the EMA writes the shards, so unsharded copies kept
     from the forward would go stale.
     """
@@ -957,7 +959,11 @@ def _d2v2_teacher_targets(
     t_kwargs = {k: v for k, v in fwd_kwargs.items() if k not in _D2V2_TEACHER_DROP_KWARGS}
     t_kwargs["input_ids"] = torch.where(labels != -100, labels, batch["input_ids"])
     with torch.no_grad():
-        t_out = teacher_fwd(**t_kwargs, return_layer_states_k=int(num_layers))
+        t_out = teacher_fwd(
+            **t_kwargs,
+            return_layer_states_k=int(num_layers),
+            return_layer_states_kind=target_kind,
+        )
     for unit in teacher_fsdp_units:
         unit.reshard()
     seg, num_seg, valid = d2v2.batch_segments(batch)
@@ -2103,9 +2109,9 @@ def _evaluate(
     """Mean MLM loss over the eval set (batch-size weighted, all-reduced).
 
     ``d2v2_aux`` (data2vec2 runs): a dict with ``teacher``, ``head``,
-    ``teacher_fsdp_units``, ``num_layers`` and ``loss_scale``. The latent loss
-    on the eval set, weighted the same way, is written back to it as
-    ``d2v2_aux["loss"]``; the return value stays the MLM loss.
+    ``teacher_fsdp_units``, ``num_layers``, ``target_kind`` and ``loss_scale``.
+    The latent loss on the eval set, weighted the same way, is written back to
+    it as ``d2v2_aux["loss"]``; the return value stays the MLM loss.
     """
     # Eval intentionally stays eager. The eval loader uses the padded path
     # (no cu_seqlens/max_seqlen), which differs from packed training and can
@@ -2132,6 +2138,7 @@ def _evaluate(
                 d2v2_targets = _d2v2_teacher_targets(
                     batch, fwd_kwargs, d2v2_aux["teacher"],
                     d2v2_aux["teacher_fsdp_units"], d2v2_aux["num_layers"],
+                    d2v2_aux["target_kind"],
                 )
                 fwd_kwargs["return_hidden"] = True
             out = model(**fwd_kwargs)
@@ -3311,6 +3318,7 @@ def run_pure_pretraining(
     d2v2_head = None
     d2v2_lambda = 0.0
     d2v2_num_layers = int(model.config.num_hidden_layers)
+    d2v2_target_kind = str(getattr(pretrain_config, "d2v2_target", "residual"))
     # Warm start: MLM-only for d2v2_start_step optimizer steps, then the
     # teacher is copied from the student. Teacher and head are built now
     # either way (same sharding/compile, head in the optimizer from step 0).
@@ -3326,13 +3334,14 @@ def run_pure_pretraining(
         ).to(device)
         d2v2_lambda = d2v2.resolve_lambda(pretrain_config, int(model.config.hidden_size))
         logger.info(
-            "data2vec2: lambda=%.4g%s, loss_scale=%g, target=mean of all %d layers "
-            "(instance norm), head=%d layers, EMA %.6g -> %.6g over %d updates, "
+            "data2vec2: lambda=%.4g%s, loss_scale=%g, target=mean of all %d layers' "
+            "%s outputs (instance norm), head=%d layers, EMA %.6g -> %.6g over %d updates, "
             "start after step %d",
             d2v2_lambda,
             " (auto 0.45/(2*hidden_size))" if pretrain_config.d2v2_lambda is None else "",
             pretrain_config.d2v2_loss_scale,
             d2v2_num_layers,
+            d2v2_target_kind,
             pretrain_config.d2v2_head_layers,
             pretrain_config.d2v2_ema_decay_start,
             pretrain_config.d2v2_ema_decay_end,
@@ -4648,6 +4657,7 @@ def run_pure_pretraining(
                                 d2v2_targets = _d2v2_teacher_targets(
                                     batch, fwd_kwargs, d2v2_teacher_fwd,
                                     d2v2_teacher_fsdp_units, d2v2_num_layers,
+                                    d2v2_target_kind,
                                 )
                                 fwd_kwargs["return_hidden"] = True
                             out = model(**fwd_kwargs)
@@ -5281,6 +5291,7 @@ def run_pure_pretraining(
                                 teacher=d2v2_teacher, head=d2v2_head,
                                 teacher_fsdp_units=d2v2_teacher_fsdp_units,
                                 num_layers=d2v2_num_layers,
+                                target_kind=d2v2_target_kind,
                                 loss_scale=pretrain_config.d2v2_loss_scale,
                             )
                             if d2v2_started and not mixture else None

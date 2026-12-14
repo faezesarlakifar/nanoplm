@@ -70,6 +70,14 @@ def validate_data2vec2_compat(model_config, pretrain_config) -> None:
         raise ValueError("data2vec2=true is not supported with model.use_moe=true yet.")
     if getattr(pretrain_config, "fp8", False):
         raise ValueError("data2vec2=true is not supported with fp8=true.")
+    # FFN targets average every layer's MLP output, so every layer needs one.
+    if getattr(pretrain_config, "d2v2_target", "residual") == "ffn" and getattr(
+        model_config, "no_mlp_on_first_layer", False
+    ):
+        raise ValueError(
+            "d2v2_target='ffn' needs an MLP in every layer; set "
+            "model.no_mlp_on_first_layer=false."
+        )
     # Allow-list: "reduce-overhead" and "max-autotune" both turn on CUDA graphs.
     # use_compile_max_autotune leaves compile_mode None (the pipeline maps it to
     # "max-autotune-no-cudagraphs"), so it passes.

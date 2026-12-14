@@ -1093,7 +1093,40 @@ class ModernBertEncoderLayer(nn.Module):
         repo_active: bool = False,
         prores_alpha: "torch.Tensor | float" = 1.0,
         loop_count: "torch.Tensor | int | None" = None,
-    ) -> torch.Tensor:
+        return_mlp_out: bool = False,
+    ) -> "torch.Tensor | tuple[torch.Tensor, torch.Tensor]":
+        if return_mlp_out:
+            # data2vec2 FFN targets (teacher path): one application, returned
+            # as (x, mlp_out). A static Python bool, so the default graph is
+            # untouched and the capture is part of the traced return value.
+            if loop_count is not None or self.repeats != 1:
+                raise NotImplementedError(
+                    "return_mlp_out is not supported with Loopie repeats or looping."
+                )
+            if self._use_internal_layer_ac():
+                raise NotImplementedError(
+                    "return_mlp_out is not supported with layer-mode activation "
+                    "checkpointing in training (the data2vec2 teacher runs in eval)."
+                )
+            if self.mlp is None:
+                raise ValueError(
+                    "return_mlp_out needs a layer with an MLP "
+                    "(no_mlp_on_first_layer removes it from layer 0)."
+                )
+            x, mlp_out = self._forward_once(
+                x,
+                attn_mask=attn_mask,
+                cos_sin=cos_sin,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                window_size=window_size,
+                position_ids=position_ids,
+                token_mask=token_mask,
+                repo_active=repo_active,
+                prores_alpha=prores_alpha,
+                return_mlp_out=True,
+            )
+            return self.repeat_tap(x, 0), mlp_out
         if not isinstance(loop_count, torch.Tensor):
             # Fixed depth (None -> self.repeats) or a Python int R. Both are
             # trace-time constants, so the loop unrolls inside the compiled
@@ -1199,7 +1232,8 @@ class ModernBertEncoderLayer(nn.Module):
         token_mask: Optional[torch.Tensor] = None,
         repo_active: bool = False,
         prores_alpha: "torch.Tensor | float" = 1.0,
-    ) -> torch.Tensor:
+        return_mlp_out: bool = False,
+    ) -> "torch.Tensor | tuple[torch.Tensor, torch.Tensor]":
         do_ckpt_attn = (
             self.activation_checkpointing
             and self.training
@@ -1384,6 +1418,9 @@ class ModernBertEncoderLayer(nn.Module):
                     attention_mask=token_mask,
                 )
                 x = _residual_add(x, mlp_out, prores_alpha)
+            if return_mlp_out:
+                # Pre-residual FFN output (not scaled by the ProRes alpha).
+                return x, mlp_out
         return x
 
 
@@ -2178,14 +2215,24 @@ class ModernBertModel(nn.Module):
         loop_count: "torch.Tensor | int | None" = None,
         recycling_bptt: Optional[int] = None,
         return_layer_states_k: int = 0,
+        return_layer_states_kind: str = "residual",
     ) -> "torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]":
         """Encoder forward.
 
         ``return_layer_states_k`` (a static Python int) > 0 also returns the
         outputs of the last K layers (residual stream before ``final_norm``),
         oldest first, as ``(hidden, states)``. Used for data2vec targets.
+        ``return_layer_states_kind`` (static) picks what each state is:
+        ``"residual"`` the layer output, ``"ffn"`` the layer's MLP output
+        before its residual add (data2vec 2.0 targets).
         """
         n_states = int(return_layer_states_k)
+        if return_layer_states_kind not in ("residual", "ffn"):
+            raise ValueError(
+                "return_layer_states_kind must be 'residual' or 'ffn', "
+                f"got {return_layer_states_kind!r}"
+            )
+        ffn_states = n_states > 0 and return_layer_states_kind == "ffn"
         if n_states > 0:
             if self.config.use_mhc_lite or self.config.use_loopie:
                 raise ValueError(
@@ -2201,6 +2248,22 @@ class ModernBertModel(nn.Module):
                     f"{len(self.layers)} encoder layers."
                 )
         first_state_layer = len(self.layers) - n_states
+        if ffn_states:
+            if (
+                self.training
+                and self.config.activation_checkpointing
+                and str(self.config.activation_checkpointing_mode).strip().lower() == "layer"
+            ):
+                raise NotImplementedError(
+                    "return_layer_states_kind='ffn' is not supported with layer-mode "
+                    "activation checkpointing in training (the data2vec2 teacher runs in eval)."
+                )
+            for i in range(first_state_layer, len(self.layers)):
+                if self.layers[i].mlp is None:
+                    raise ValueError(
+                        f"return_layer_states_kind='ffn' needs an MLP in each of the last "
+                        f"{n_states} layers; layer {i} has none (no_mlp_on_first_layer)."
+                    )
         layer_states: list[torch.Tensor] = []
 
         # ---- varlen (flash-attention) path --------------------------------
@@ -2408,6 +2471,20 @@ class ModernBertModel(nn.Module):
                             x = _checkpoint(_layer_forward, x, use_reentrant=False)
                         except TypeError:  # older torch checkpoint API
                             x = _checkpoint(_layer_forward, x)
+                    elif ffn_states and i >= first_state_layer:
+                        x, mlp_out = layer(
+                            x,
+                            cos_sin=rope[lt],
+                            cu_seqlens=_cu_seqlens,
+                            max_seqlen=_max_seqlen,
+                            window_size=windows[lt],
+                            position_ids=_position_ids,
+                            repo_active=repo_active,
+                            prores_alpha=alpha,
+                            loop_count=loop_count,
+                            return_mlp_out=True,
+                        )
+                        layer_states.append(mlp_out)
                     else:
                         x = layer(
                             x,
@@ -2420,7 +2497,7 @@ class ModernBertModel(nn.Module):
                             prores_alpha=alpha,
                             loop_count=loop_count,
                         )
-                    if i >= first_state_layer:
+                    if i >= first_state_layer and not ffn_states:
                         layer_states.append(x)
 
             if self.config.use_mhc_lite:
@@ -2621,6 +2698,19 @@ class ModernBertModel(nn.Module):
                         x = _checkpoint(_layer_forward, x, use_reentrant=False)
                     except TypeError:  # older torch checkpoint API
                         x = _checkpoint(_layer_forward, x)
+                elif ffn_states and i >= first_state_layer:
+                    x, mlp_out = layer(
+                        x,
+                        attn_mask=attn_masks[layer_type],
+                        cos_sin=rope[layer_type],
+                        position_ids=None,
+                        token_mask=attention_mask,
+                        repo_active=repo_active,
+                        prores_alpha=alpha,
+                        loop_count=loop_count,
+                        return_mlp_out=True,
+                    )
+                    layer_states.append(mlp_out)
                 else:
                     x = layer(
                         x,
@@ -2632,7 +2722,7 @@ class ModernBertModel(nn.Module):
                         prores_alpha=alpha,
                         loop_count=loop_count,
                     )
-                if i >= first_state_layer:
+                if i >= first_state_layer and not ffn_states:
                     layer_states.append(x)
 
         if self.config.use_mhc_lite:
@@ -2926,6 +3016,7 @@ class ModernBertForMaskedLM(nn.Module):
         num_valid_tokens: Optional[torch.Tensor] = None,
         return_hidden: bool = False,
         return_layer_states_k: int = 0,
+        return_layer_states_kind: str = "residual",
     ) -> MLMOutput:
         """MLM forward.
 
@@ -2933,7 +3024,9 @@ class ModernBertForMaskedLM(nn.Module):
         unchanged): ``return_hidden`` adds the final hidden state to the
         output; ``return_layer_states_k`` > 0 is the teacher path: it returns
         only the last K layer outputs plus the final hidden, skipping the head,
-        logits and loss. Both are flattened to align with
+        logits and loss; ``return_layer_states_kind`` selects block outputs
+        (``"residual"``) or pre-residual MLP outputs (``"ffn"``), see
+        ``ModernBertModel.forward``. Both are flattened to align with
         ``labels.reshape(-1)`` / ``input_ids.reshape(-1)``.
         """
         n_states = int(return_layer_states_k)
@@ -2970,6 +3063,7 @@ class ModernBertForMaskedLM(nn.Module):
                 loop_count=loop_count,
                 recycling_bptt=recycling_bptt,
                 return_layer_states_k=n_states,
+                return_layer_states_kind=return_layer_states_kind,
             )
             # x: (F, hidden) where F is fixed flat length
             if n_states > 0:
@@ -3038,6 +3132,7 @@ class ModernBertForMaskedLM(nn.Module):
                 loop_count=loop_count,
                 recycling_bptt=recycling_bptt,
                 return_layer_states_k=n_states,
+                return_layer_states_kind=return_layer_states_kind,
             )
             # x: (total_tokens, hidden) — flat, no padding
 
@@ -3081,6 +3176,7 @@ class ModernBertForMaskedLM(nn.Module):
             loop_count=loop_count,
             recycling_bptt=recycling_bptt,
             return_layer_states_k=n_states,
+            return_layer_states_kind=return_layer_states_kind,
         )
         if n_states > 0:
             x, states = x

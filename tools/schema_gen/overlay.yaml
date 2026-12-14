@@ -100,6 +100,7 @@ pretraining.d2v2_ema_decay_end: { minimum: 0, maximum: 1 }
 pretraining.d2v2_ema_anneal_steps: { minimum: 0 }
 pretraining.d2v2_head_layers: { minimum: 1 }
 pretraining.d2v2_start_step: { minimum: 0 }
+pretraining.d2v2_target: { enum: [residual, ffn] }
 
 # NOBLE LR scaling: only meaningful with model.use_noble.
 pretraining.noble_base_lr: { advanced: true }

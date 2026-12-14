@@ -1128,6 +1128,21 @@
             "value": true
           }
         },
+        "d2v2_target": {
+          "type": "string",
+          "default": "residual",
+          "x-nanoplm-group": "data2vec 2.0 latent loss (d2v2_* used only when data2vec2: true)",
+          "enum": [
+            "residual",
+            "ffn"
+          ],
+          "description": "per-layer target: residual (block output) | ffn (FFN output, data2vec 2.0)",
+          "x-nanoplm-visible-when": {
+            "field": "data2vec2",
+            "op": "==",
+            "value": true
+          }
+        },
         "mlm_probability": {
           "type": "number",
           "default": 0.3,

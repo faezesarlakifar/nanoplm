@@ -319,6 +319,9 @@ class PretrainingConfig:
     d2v2_ema_anneal_steps: int = 100000      # linear start -> end over this many EMA updates
     d2v2_head_layers: int = 2                # regression MLP on the student's final hidden
     d2v2_start_step: int = 0                 # MLM-only optimizer steps before data2vec starts (warm start)
+    # Per-layer teacher target: "residual" = block output (residual stream),
+    # "ffn" = the block's FFN output before the residual add (data2vec 2.0).
+    d2v2_target: str = "residual"
 
     def __post_init__(self) -> None:
         for name in (
@@ -549,6 +552,11 @@ class PretrainingConfig:
         # the total is only known once the batch size is resolved).
         if self.d2v2_start_step < 0:
             raise ValueError(f"d2v2_start_step must be >= 0, got {self.d2v2_start_step}")
+        self.d2v2_target = str(self.d2v2_target).strip().lower()
+        if self.d2v2_target not in {"residual", "ffn"}:
+            raise ValueError(
+                f"d2v2_target must be 'residual' or 'ffn', got {self.d2v2_target!r}"
+            )
 
         # The teacher is a second model; TE fp8 modules would need their own
         # recipe state per model and are not supported.
